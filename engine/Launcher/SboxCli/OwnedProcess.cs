@@ -9,12 +9,11 @@ internal static class OwnedProcess
 {
 	/// <summary>
 	/// Start an instance that the OS kills when this CLI exits, however it exits.
+	/// KillOnParentExit is a job object on Windows and PR_SET_PDEATHSIG on Linux (both .NET 11),
+	/// so the launch is the same on either.
 	/// </summary>
 	internal static Process Start( string executable, string directory, IReadOnlyList<string> arguments )
 	{
-		if ( !OperatingSystem.IsWindows() )
-			throw new PlatformNotSupportedException( "Launching owned instances currently requires Windows. Use --connect for an existing instance." );
-
 		// The child inherits no handles and gets NUL for stdio: engine output must never corrupt
 		// the MCP stream or keep the client's pipe open after this bridge exits. Logs stay on disk.
 		using var nul = File.OpenNullHandle();

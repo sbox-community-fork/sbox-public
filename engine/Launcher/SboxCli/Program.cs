@@ -86,6 +86,7 @@ internal static class Program
 
 			using var lifetime = new CancellationTokenSource();
 			Console.CancelKeyPress += ( _, e ) => { e.Cancel = true; lifetime.Cancel(); };
+			using var termination = WatchTermination( lifetime );
 
 			if ( options.CallTool is not null )
 				return await Call( options, lifetime.Token );
@@ -486,5 +487,30 @@ internal static class Program
 	{
 		try { return JsonNode.Parse( line )?["id"]?.ToJsonString(); }
 		catch ( Exception ) { return null; }
+	}
+
+	/// <summary>
+	/// SIGTERM has no managed event like CancelKeyPress, so register one that runs the same
+	/// graceful shutdown. No-op on Windows. The caller disposes it with the application lifetime.
+	/// </summary>
+	static IDisposable WatchTermination( CancellationTokenSource lifetime )
+	{
+		if ( OperatingSystem.IsWindows() )
+			return NullDisposable.Instance;
+
+		return PosixSignalRegistration.Create( PosixSignal.SIGTERM, context =>
+		{
+			context.Cancel = true;
+
+			try { lifetime.Cancel(); }
+			catch ( ObjectDisposedException ) { }
+		} );
+	}
+
+	sealed class NullDisposable : IDisposable
+	{
+		internal static readonly NullDisposable Instance = new();
+
+		public void Dispose() { }
 	}
 }
