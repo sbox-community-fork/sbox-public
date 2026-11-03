@@ -107,6 +107,41 @@ unsafe class ResourceCompileContextImp : ResourceCompileContext, IDisposable
 		return Sandbox.FileReference.FromPath( path ).Path;
 	}
 
+	/// <summary>
+	/// Declare this source's "_d" blob sidecar: a compile input that native also has to count as a related
+	/// file of the asset, or nothing owns the file.
+	/// </summary>
+	/// <remarks>
+	/// Native names only "%s_c" and "%s.meta", so it can't associate a "_d" with its asset - and a file in a
+	/// mod that nothing owns is pruned from it as stale. Registering the sidecar as a related file keeps it,
+	/// keyed by the lowercase identity it is written with, which is the path native resolves the asset by.
+	/// </remarks>
+	internal void AddBlobSidecar()
+	{
+		var absolute = AbsolutePath;
+
+		// Still a compile input: watch it, and recompile once it appears. Optional because most
+		// resources never have one, and the spellings resolve to whatever the disk actually has.
+		if ( !string.IsNullOrEmpty( absolute ) )
+			AddCompileReference( absolute + "_d", optional: true );
+
+		// Only a sidecar that exists needs an owner. Most resources have none, and declaring a missing
+		// one would list a game file that is never there.
+		var sidecar = GetBlobSidecarPath( RelativePath );
+		if ( sidecar is null || !Asset.RelatedFileExists( absolute, "_d" ) ) return;
+
+		_context.RegisterAdditionalRelatedFile_Game( GetGameFileReferencePath( sidecar ) );
+	}
+
+	/// <summary>
+	/// The game-relative path of a source's "_d" blob sidecar. Engine-owned sidecars live beside the
+	/// lowercase identity, never beside the source's disk spelling.
+	/// </summary>
+	internal static string GetBlobSidecarPath( string relativeSourcePath )
+	{
+		return string.IsNullOrEmpty( relativeSourcePath ) ? null : relativeSourcePath.LowercaseFileName() + "_d";
+	}
+
 	public override void AddCompiledReference( string path )
 	{
 		_context.ReportBuildPrerequisite( path );

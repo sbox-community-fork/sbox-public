@@ -102,4 +102,29 @@ public class ResourceCompileCaseIdentityTests
 		Assert.AreEqual( (files.Canonical, true), context.References[0] );
 		Assert.AreEqual( "{\"value\":7}", File.ReadAllText( files.Legacy ) );
 	}
+
+	/// <summary>
+	/// The sidecar is registered with native as a related file of the asset, so its path has to be the identity
+	/// native resolves the asset by - native cannot associate a sidecar whose name doesn't match it.
+	/// </summary>
+	[TestMethod]
+	public void BlobSidecar_LivesOnTheLowercaseIdentity()
+	{
+		Assert.AreEqual( Path.Combine( "scenes", "devstead.scene_d" ),
+			Editor.ResourceCompileContextImp.GetBlobSidecarPath( "scenes/DevStead.scene" ) );
+	}
+
+	[TestMethod]
+	public void BlobSidecar_KeepsTheDirectorySpelling()
+	{
+		Assert.AreEqual( Path.Combine( "Assets", "DevPlace", "scene_01.scene_d" ),
+			Editor.ResourceCompileContextImp.GetBlobSidecarPath( "Assets/DevPlace/Scene_01.scene" ) );
+	}
+
+	[TestMethod]
+	public void BlobSidecar_NoSourcePathHasNone()
+	{
+		Assert.IsNull( Editor.ResourceCompileContextImp.GetBlobSidecarPath( null ) );
+		Assert.IsNull( Editor.ResourceCompileContextImp.GetBlobSidecarPath( "" ) );
+	}
 }

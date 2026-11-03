@@ -42,11 +42,12 @@ internal class PrefabResourceCompiler : ResourceCompiler
 
 		context.Data.Write( jsonString );
 
+		// Optional: most prefabs never have one, and declaring it keeps native owning the sidecar
+		context.AddBlobSidecar();
+
 		var blobPath = Asset.ResolveRelatedFilePath( context.AbsolutePath, "_d" );
 		if ( File.Exists( blobPath ) )
 		{
-			context.AddCompileReference( blobPath );
-
 			var blobData = File.ReadAllBytes( blobPath );
 			unsafe
 			{

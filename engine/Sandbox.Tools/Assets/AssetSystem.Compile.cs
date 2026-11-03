@@ -250,9 +250,10 @@ public static partial class AssetSystem
 
 		context.Data.WriteUtf8( jsonString );
 
-		// Write binary blob data to BLOB block if companion file exists, and compile again once one does
+		// Write binary blob data to BLOB block if companion file exists, and compile again once one does.
+		// AddBlobSidecar also tells native the sidecar belongs to this asset, or it prunes it from the mod.
+		context.AddBlobSidecar();
 		var blobPath = Asset.ResolveRelatedFilePath( sourcePath, "_d" );
-		context.AddCompileReference( blobPath, optional: true );
 		if ( System.IO.File.Exists( blobPath ) )
 		{
 			var blobData = System.IO.File.ReadAllBytes( blobPath );
