@@ -47,8 +47,14 @@ public static class SceneEditorExtensions
 	}
 
 	/// <summary>
-	/// Locks the cursor to a specific widget. If we go outside it, this function will
-	/// wrap the cursor around nicely.
+	/// Locks the cursor to a specific widget. If we go outside it, the cursor is carried across to
+	/// the opposite side, so a turn can run past the edge of the viewport instead of stopping at it.
+	/// <para>
+	/// The trigger rect is inset by <paramref name="margin"/>, which is what keeps the pointer inside
+	/// the widget: it is carried across while still over the viewport, so Qt goes on delivering what
+	/// it sees and the widget never notices the pointer leaving. Triggering at the true edge instead
+	/// would lose that, because the frame the pointer crosses it is the last one Qt reports.
+	/// </para>
 	/// </summary>
 	public static bool LockCursorToCanvas( Widget canvas, int margin = 16 )
 	{
