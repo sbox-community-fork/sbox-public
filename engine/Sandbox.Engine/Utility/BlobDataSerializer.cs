@@ -315,8 +315,13 @@ internal static class BlobDataSerializer
 		if ( filePath.EndsWith( "_c" ) )
 			filePath = filePath[..^2];
 
-		var sidecarPath = filePath + "_d";
+		// Sidecars are written at the lowercase identity, so that's where to look first. Trees
+		// written before that rule keep the source's spelling, so those are still checked.
+		var sidecarPath = filePath.LowercaseFileName() + "_d";
+		var legacySidecarPath = sidecarPath == filePath + "_d" ? null : filePath + "_d";
 		var compiledPath = filePath + "_c";
+
+		string[] sidecars = [sidecarPath, legacySidecarPath];
 
 		ReadOnlySpan<BaseFileSystem> filesystems =
 		[
@@ -330,8 +335,11 @@ internal static class BlobDataSerializer
 				continue;
 
 			// The "_d" sidecar is already stored in the blob-file format.
-			if ( fs.FileExists( sidecarPath ) )
-				return ParseFile( fs.ReadAllBytes( sidecarPath ) );
+			foreach ( var sidecar in sidecars )
+			{
+				if ( !string.IsNullOrEmpty( sidecar ) && fs.FileExists( sidecar ) )
+					return ParseFile( fs.ReadAllBytes( sidecar ) );
+			}
 
 			// Otherwise pull the compiled blob block out of the compiled resource.
 			if ( fs.FileExists( compiledPath ) )
@@ -344,8 +352,11 @@ internal static class BlobDataSerializer
 
 		// Final fallback: a loose sidecar on raw disk (e.g. freshly saved in the editor and not
 		// yet visible through a mounted filesystem).
-		if ( File.Exists( sidecarPath ) )
-			return ParseFile( File.ReadAllBytes( sidecarPath ) );
+		foreach ( var sidecar in sidecars )
+		{
+			if ( !string.IsNullOrEmpty( sidecar ) && File.Exists( sidecar ) )
+				return ParseFile( File.ReadAllBytes( sidecar ) );
+		}
 
 		return null;
 	}
