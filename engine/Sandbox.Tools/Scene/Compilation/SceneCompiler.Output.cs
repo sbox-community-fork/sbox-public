@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
@@ -117,7 +117,7 @@ internal static partial class SceneCompiler
 
 	static void WriteBake( string path, byte[] data )
 	{
-		Sandbox.CaseInsensitivePhysicalFileSystem.EnsureDirectory( Path.GetDirectoryName( path ) );
+		Sandbox.CaseInsensitivePhysicalFileSystem.ResolveDirectory( Path.GetDirectoryName( path ) );
 		var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
 		try
 		{

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Linq;
 
@@ -40,7 +40,7 @@ internal static class SceneDataFolder
 		}
 
 		// Create it beside the directory that is really there, never a lowercased twin of it.
-		return Sandbox.CaseInsensitivePhysicalFileSystem.EnsureDirectory( canonical );
+		return Sandbox.CaseInsensitivePhysicalFileSystem.ResolveDirectory( canonical );
 	}
 
 	static bool SameDirectory( string left, string right )
