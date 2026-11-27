@@ -10,7 +10,15 @@ public class MaterialGeneratorCaseIdentityTests
 {
 	sealed class TextureAsset : Asset
 	{
-		public TextureAsset() => RelativePath = "Textures/Brick_Color.PNG";
+		public TextureAsset()
+		{
+			// A native asset: identity path, the source's real spelling, and the absolute path the
+			// disk actually has. The directory here is mixed case on purpose.
+			Path = "textures/brick_color.png";
+			RelativePath = "Textures/Brick_Color.PNG";
+			AbsolutePath = "/project/Assets/Textures/Brick_Color.PNG";
+		}
+
 		internal override void UpdateInternals() { }
 		public override bool CanRecompile => false;
 		public override string GetCompiledFile( bool absolute = false ) => null;
@@ -59,9 +67,17 @@ public class MaterialGeneratorCaseIdentityTests
 			Assert.AreEqual( Path.Combine( directory, "brick.vmat" ), target );
 			Assert.IsTrue( File.Exists( target ) );
 			var contents = File.ReadAllText( target );
-			StringAssert.Contains( contents, "\"textures/brick_color.png\"" );
-			StringAssert.Contains( contents, "shader \"shaders/mixed.shader\"" );
+
+			// Textures are opened by the compiler itself, so the reference names the file as the disk does.
+			StringAssert.Contains( contents, "\"Textures/Brick_Color.PNG\"" );
+
+			// A shader's compiled output is the identity, in the directory the disk really has.
+			StringAssert.Contains( contents, "shader \"Shaders/mixed.shader\"" );
+
 			Assert.AreEqual( 1, Directory.GetFiles( directory ).Length );
+
+			// The engine must never create a lowercased sibling of a directory that is really there.
+			CollectionAssert.AreEqual( new[] { directory }, Directory.GetDirectories( Path.GetDirectoryName( directory ) ) );
 		}
 		finally
 		{

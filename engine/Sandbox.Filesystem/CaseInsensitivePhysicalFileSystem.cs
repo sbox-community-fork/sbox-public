@@ -70,6 +70,24 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 	private static readonly Lazy<CaseInsensitivePhysicalFileSystem> _shared = new( () => new CaseInsensitivePhysicalFileSystem() );
 
 	/// <summary>
+	/// Create a directory for a path the engine derived, resolving the part of it that already exists
+	/// to the spelling the disk uses. A write then lands beside the real directory instead of leaving a
+	/// lowercased twin of it - the siblings differ on a case-sensitive filesystem and neither is complete.
+	/// </summary>
+	/// <returns>The directory that exists, with the casing it has on disk.</returns>
+	internal static string EnsureDirectory( string path )
+	{
+		if ( string.IsNullOrEmpty( path ) )
+			return path;
+
+		var resolved = ResolveNativeCasing( path );
+
+		if ( !Directory.Exists( resolved ) )
+			Directory.CreateDirectory( resolved );
+
+		return resolved;
+	}
+
 	/// Walk each component of <paramref name="path"/> and resolve it to the casing it has on
 	/// disk. A component that already exists exactly as given is kept as-is, so a path that's
 	/// already correct is never rewritten - that matters when two folders differ only by case,

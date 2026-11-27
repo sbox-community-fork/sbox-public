@@ -1,4 +1,4 @@
-﻿using NativeEngine;
+using NativeEngine;
 using System;
 using System.IO;
 
@@ -166,6 +166,33 @@ public abstract partial class Asset
 
 		IsDeleted = true;
 		return true;
+	}
+
+	/// <summary>
+	/// The asset's path relative to the root it is mounted under, with the directory casing the disk
+	/// uses and the file name as the engine's identity (<see cref="Path"/>) has it. Anything written
+	/// beside an asset resolves its directory by this, so a write never lands in a lowercased twin of
+	/// the directory that is really there.
+	/// </summary>
+	internal string GetDiskRelativePath()
+	{
+		var identity = Path;
+		var absolute = AbsolutePath;
+
+		if ( string.IsNullOrEmpty( identity ) )
+			return RelativePath?.NormalizeFilename( false, false );
+
+		if ( string.IsNullOrEmpty( absolute ) || absolute.Length <= identity.Length )
+			return identity;
+
+		var tail = absolute[^identity.Length..];
+
+		// The tail only names this asset's path when it is the same path with different casing - an asset
+		// whose compiled extension differs from its source's (.wav -> .vsnd) has no such path on disk.
+		if ( !string.Equals( tail, identity, StringComparison.OrdinalIgnoreCase ) )
+			return identity;
+
+		return tail.NormalizeFilename( false, false );
 	}
 
 	internal string GetRelatedSourcePath()
