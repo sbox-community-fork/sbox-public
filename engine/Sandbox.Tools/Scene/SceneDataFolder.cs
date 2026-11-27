@@ -39,8 +39,8 @@ internal static class SceneDataFolder
 			}
 		}
 
-		Directory.CreateDirectory( canonical );
-		return canonical;
+		// Create it beside the directory that is really there, never a lowercased twin of it.
+		return Sandbox.CaseInsensitivePhysicalFileSystem.EnsureDirectory( canonical );
 	}
 
 	static bool SameDirectory( string left, string right )

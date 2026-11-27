@@ -149,8 +149,9 @@ internal static partial class SceneCompiler
 		SceneEditorSession editor, SourceRevision sourceRevision, SceneCompilerSettings settings, SceneCompileSession session )
 	{
 		const string outputFolder = "/compiled";
-		// Fragment folders use the lowercase identity, not the source's disk case.
-		var resourceFolder = $"{Path.ChangeExtension( AssetSystem.LowercaseAssetFileName( sourceAsset.Path ), null )}_scene_data{outputFolder}";
+		// Fragment folders use the lowercase identity for the file name, in the directory the disk
+		// really has: a lowercased sibling of it would shadow the source's own folder.
+		var resourceFolder = $"{Path.ChangeExtension( sourceAsset.GetDiskRelativePath().LowercaseFileName(), null )}_scene_data{outputFolder}";
 		var discovered = DiscoverSources( compiled ).ToArray();
 		var meshes = Gather<MeshComponent>( discovered ).ToArray();
 		var props = Gather<ModelRenderer>( discovered ).ToArray();

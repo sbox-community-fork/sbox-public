@@ -258,7 +258,7 @@ internal static class MaterialGenerator
 			if ( !suffixMap.TryGetValue( suffix, out var variable ) )
 				continue;
 
-			textures.Add( $"\t{variable} \"{asset.RelativePath.NormalizeFilename( false )}\"" );
+			textures.Add( $"\t{variable} \"{asset.GetDiskRelativePath()}\"" );
 
 			if ( forceMetalnessFeature && suffix.Equals( "metal", StringComparison.OrdinalIgnoreCase ) )
 				features.Add( "\tF_METALNESS_TEXTURE 1" );
@@ -270,7 +270,9 @@ internal static class MaterialGenerator
 		var builder = new StringBuilder();
 		builder.AppendLine( "Layer0" );
 		builder.AppendLine( "{" );
-		builder.AppendLine( $"\tshader \"{shaderPath.NormalizeFilename( false )}\"" );
+		// The compiler opens "<reference>_c" verbatim, so the directory keeps the casing it has on
+		// disk and only the file name is the identity the compiled shader is written under.
+		builder.AppendLine( $"\tshader \"{shaderPath.NormalizeFilename( false, false ).LowercaseFileName()}\"" );
 		builder.AppendLine();
 
 		if ( features.Count > 0 )

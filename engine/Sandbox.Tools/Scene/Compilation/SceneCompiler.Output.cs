@@ -117,7 +117,7 @@ internal static partial class SceneCompiler
 
 	static void WriteBake( string path, byte[] data )
 	{
-		Directory.CreateDirectory( Path.GetDirectoryName( path ) );
+		Sandbox.CaseInsensitivePhysicalFileSystem.EnsureDirectory( Path.GetDirectoryName( path ) );
 		var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
 		try
 		{

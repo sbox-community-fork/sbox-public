@@ -71,7 +71,7 @@ public class AssetCaseIdentityTests
 			var original = field.GetValue( null );
 			try
 			{
-				field.SetValue( null, new Dictionary<ulong, Asset> { { 1, asset } } );
+				field.SetValue( null, new System.Collections.Concurrent.ConcurrentDictionary<ulong, Asset> { [1] = asset } );
 				EditorUtility.RenameDirectory( sourceDirectory, targetDirectory );
 
 				var target = System.IO.Path.Combine( targetDirectory, "NestedAssets", "Devstead.SCENE" );
