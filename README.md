@@ -16,10 +16,10 @@ An unofficially official, lightly opinionated, fork of the S&Box Engine.
 
 ## Our Promises
 
-Every PR here must meet the same standards as Upstream (Facepunch) in the effort they can hopefully be merged up.
-The main branch is "LTS Stable". Meaning big changes hit here later than the Steam version.
-Upstream is rebased in, meaning, in layman terms, fork-specific changes and additions act as "mods" on main.
-Prioritized Linux support.
+* Every PR here must meet the same standards as Upstream (Facepunch) in the effort they can hopefully be merged up.
+* The main branch is "LTS Stable". Meaning big changes hit here later than the Steam version.
+* Upstream is rebased in, meaning, in layman terms, fork-specific changes and additions act as "mods" on main.
+* Prioritized Linux support.
 
 # s&box
 
