@@ -10,6 +10,9 @@ public class AssetPathFlagTests
 	{
 		public void SetPath( string path ) => AbsolutePath = path;
 
+		/// <summary>Mark this as an asset a compiler wrote, with no source of its own.</summary>
+		public void SetTrivialChild() => IsTrivialChild = true;
+
 		internal override void UpdateInternals() { }
 		public override bool CanRecompile => false;
 		public override string GetCompiledFile( bool absolute ) => null;
@@ -68,10 +71,41 @@ public class AssetPathFlagTests
 		asset.SetPath( "/home/user/.sbox/transient/foo.vmdl" );
 		Assert.IsTrue( asset.IsTransient );
 
-		asset.SetPath( "/home/user/game/addons/menu/transients/foo.vmdl" );
-		Assert.IsTrue( asset.IsTransient );
-
 		asset.SetPath( "/home/user/game/core/models/foo.vmdl" );
 		Assert.IsFalse( asset.IsTransient );
+	}
+
+	/// <summary>
+	/// The built-in menu's generated textures are shared by every project, so they live in the engine's folder rather
+	/// than a project's. Only the children a generator wrote count: a source asset sitting in there is not transient.
+	/// </summary>
+	[TestMethod]
+	[DoNotParallelize]
+	public void TransientFlagMatchesMenuGeneratedTextures()
+	{
+		var root = System.IO.Directory.CreateTempSubdirectory();
+		var generated = System.IO.Directory.CreateDirectory(
+			System.IO.Path.Combine( root.FullName, "addons", "menu", "Assets", "textures", "generated" ) ).FullName;
+
+		EngineFileSystem.Initialize( root.FullName, skipBaseFolderInit: true );
+
+		try
+		{
+			var asset = new StubAsset();
+			asset.SetPath( System.IO.Path.Combine( generated, "crc.vtex" ) );
+
+			Assert.IsFalse( asset.IsTransient, "A child with a source of its own isn't generated anywhere" );
+
+			asset.SetTrivialChild();
+			Assert.IsTrue( asset.IsTransient );
+
+			asset.SetPath( System.IO.Path.Combine( root.FullName, "addons", "menu", "Assets", "textures", "other", "crc.vtex" ) );
+			Assert.IsFalse( asset.IsTransient, "Only the generated folder is transient, not the whole menu" );
+		}
+		finally
+		{
+			EngineFileSystem.Shutdown();
+			root.Delete( true );
+		}
 	}
 }
