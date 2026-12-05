@@ -18,12 +18,12 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 	private readonly ConcurrentDictionary<string, DirectoryEntries> _directoryCache = new( StringComparer.Ordinal );
 
 	/// <summary>
-	/// Input path -> resolved path with correct on-disk casing.
+	/// Input path -> resolved path with correct on-disk casing, and the listing that decided it.
 	///
 	/// Keyed exactly, not ignoring case: when two folders differ only by case they both really
 	/// exist, and "code" and "Code" have to be able to resolve to different places.
 	/// </summary>
-	private readonly ConcurrentDictionary<string, string> _resolvedPathCache = new( StringComparer.Ordinal );
+	private readonly ConcurrentDictionary<string, ResolvedPath> _resolvedPathCache = new( StringComparer.Ordinal );
 
 	/// <summary>
 	/// Input path -> what it resolved to when some part of it didn't exist and the part that did was cased differently,
@@ -35,6 +35,13 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 	private readonly ConcurrentDictionary<string, Miss> _missCache = new( StringComparer.Ordinal );
 
 	private sealed record Miss( string Resolved, DirectoryEntries Deepest );
+
+	/// <summary>
+	/// A resolved path and the listing that decided it: the one of the first component the disk spelled differently, or
+	/// - when it spelled them all as asked - the last one, which holds the final name. Either changing means the answer
+	/// may no longer hold: a name now spelled exactly as asked is the real one, and one that was there may be gone.
+	/// </summary>
+	private sealed record ResolvedPath( string Path, DirectoryEntries Gate );
 
 	/// <summary>Misses kept, counted here because a concurrent dictionary's Count takes every lock.</summary>
 	private int _misses;
@@ -69,9 +76,6 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 
 	private static readonly Lazy<CaseInsensitivePhysicalFileSystem> _shared = new( () => new CaseInsensitivePhysicalFileSystem() );
 
-	/// <summary>Whether <paramref name="path"/> is on disk with exactly the spelling given.</summary>
-	private static bool Exists( string path ) => File.Exists( path ) || Directory.Exists( path );
-
 	/// <summary>
 	/// Resolve a directory for a path the engine derived to the spelling the disk uses, assuming it is already there. One
 	/// that isn't is said so: making it would leave a lowercased twin of the real directory, and the two differ on a
@@ -92,6 +96,25 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 	}
 
 	/// <summary>
+	/// Create a directory the engine owns, resolving the part of the path that already exists to the spelling the disk
+	/// uses first. A write then lands beside the real directory instead of in a lowercased twin of it - the siblings
+	/// differ on a case-sensitive filesystem and neither is complete.
+	/// </summary>
+	/// <returns>The directory, which exists afterwards, with the casing it has on disk.</returns>
+	internal static string EnsureDirectory( string path )
+	{
+		if ( string.IsNullOrEmpty( path ) )
+			return path;
+
+		var resolved = ResolveNativeCasing( path );
+
+		if ( !Directory.Exists( resolved ) )
+			Directory.CreateDirectory( resolved );
+
+		return resolved;
+	}
+
+	/// <summary>
 	/// Walk each component of <paramref name="path"/> and resolve it to the casing it has on
 	/// disk. A component that already exists exactly as given is kept as-is, so a path that's
 	/// already correct is never rewritten - that matters when two folders differ only by case,
@@ -105,33 +128,28 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 	/// </summary>
 	internal string ResolvePathCasing( string path )
 	{
-		if ( path is null || path.Length < 2 )
+		// A relative path is already resolved against the working directory, and the walk below is rooted
+		if ( path is null || path.Length < 2 || !Path.IsPathRooted( path ) )
 			return path;
 
 		if ( _resolvedPathCache.TryGetValue( path, out var cached ) )
 		{
-			// A name that appears later with exactly this spelling is the real one: an alias cached before it existed
-			// must not win over it. Only paid when the cached answer isn't the path itself.
-			if ( string.Equals( cached, path, StringComparison.Ordinal ) || !Exists( path ) )
-				return cached;
+			if ( StillHolds( cached.Gate ) )
+				return cached.Path;
 
-			_resolvedPathCache[path] = path;
-			return path;
+			_resolvedPathCache.TryRemove( path, out _ );
+
+			// The walk below reads cached listings, so the one that went stale is dropped for it to be read again
+			_directoryCache.TryRemove( cached.Gate.Path, out _ );
 		}
 
 		if ( _missCache.TryGetValue( path, out var miss ) )
 		{
-			if ( miss.Deepest.IsCached( this ) && miss.Deepest.IsCurrent() )
-			{
-				if ( string.Equals( miss.Resolved, path, StringComparison.Ordinal ) || !Exists( path ) )
-					return miss.Resolved;
-
-				_missCache.TryRemove( path, out _ );
-				_resolvedPathCache[path] = path;
-				return path;
-			}
+			if ( StillHolds( miss.Deepest ) )
+				return miss.Resolved;
 
 			_missCache.TryRemove( path, out _ );
+			_directoryCache.TryRemove( miss.Deepest.Path, out _ );
 		}
 
 		// The resolved path never grows: an OrdinalIgnoreCase match is as long as the name it matched
@@ -153,6 +171,10 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 	{
 		var length = 0;
 		var at = 0;
+
+		// See ResolvedPath: the first listing that respelled a component, or else the last one consulted
+		DirectoryEntries gate = null;
+		var respelled = false;
 
 		while ( NextComponent( path, ref at, out var component ) )
 		{
@@ -178,14 +200,29 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 				}
 			}
 
+			if ( !respelled )
+			{
+				// Until something is respelled the last listing consulted is the fallback; the first respelled
+				// component then takes over, since a name spelled exactly as asked appearing there supersedes it
+				gate = entries;
+				respelled = !realName.SequenceEqual( component );
+			}
+
 			Append( buffer, ref length, realName );
 		}
 
 		var resolved = Result( path, buffer[..length] );
-		_resolvedPathCache.TryAdd( path, resolved );
+		if ( gate is not null )
+			_resolvedPathCache.TryAdd( path, new ResolvedPath( resolved, gate ) );
 
 		return resolved;
 	}
+
+	/// <summary>
+	/// Whether the listing that decided a resolution still says what it said: it's the one cached for its directory, and
+	/// that directory hasn't been written to since. Only asked on a hit, so a walk isn't repeated for a path that holds.
+	/// </summary>
+	private bool StillHolds( DirectoryEntries gate ) => gate.IsCached( this ) && gate.IsCurrent();
 
 	private void KeepMiss( string path, string resolved, DirectoryEntries deepest )
 	{
@@ -269,7 +306,7 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 		if ( !_resolvedPathCache.TryRemove( base.ConvertPathToInternalImpl( path ), out var stale ) )
 			return false;
 
-		InvalidateParent( stale );
+		InvalidateParent( stale.Path );
 		return true;
 	}
 
@@ -305,7 +342,7 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 	{
 		foreach ( var kvp in _resolvedPathCache )
 		{
-			if ( kvp.Value.StartsWith( directoryPrefix, StringComparison.Ordinal ) )
+			if ( kvp.Value.Path.StartsWith( directoryPrefix, StringComparison.Ordinal ) )
 				_resolvedPathCache.TryRemove( kvp.Key, out _ );
 		}
 	}
