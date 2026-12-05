@@ -55,9 +55,14 @@ public class ProjectCachedAssemblyCaseIdentityTests
 			Directory.CreateDirectory( bin );
 			File.WriteAllBytes( Path.Combine( bin, $"{compiler.AssemblyName}.dll" ), CreateCachedAssembly( project, compileTime ) );
 
+			// The cached assembly is only considered at all for a fingerprint that matches what this compile reads.
+			// What it's made of doesn't matter here, only that the one on disk is the one being asked for.
+			const string fingerprint = "freshness-fixture";
+			File.WriteAllText( Path.Combine( bin, $"{compiler.AssemblyName}.fingerprint" ), fingerprint );
+
 			var load = typeof( Project ).GetMethod( "LoadCachedAssembly", BindingFlags.Instance | BindingFlags.NonPublic );
 			Assert.IsNotNull( load );
-			var cached = (bool)load.Invoke( project, new object[] { compiler } );
+			var cached = (bool)load.Invoke( project, new object[] { compiler, fingerprint } );
 
 			Assert.AreEqual( expectedCached, cached, $"Incorrect cache freshness for {sourcePath}" );
 			Assert.AreEqual( expectedCached, compiler.BuildSuccess );
