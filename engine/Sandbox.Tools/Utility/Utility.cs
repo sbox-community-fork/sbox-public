@@ -456,8 +456,20 @@ public static partial class EditorUtility
 				var destination = component.Destination;
 				if ( !string.Equals( Path.GetFullPath( source ), Path.GetFullPath( destination ), StringComparison.Ordinal ) )
 				{
-					if ( move ) File.Move( source, destination, overwrite );
-					else File.Copy( source, destination, overwrite );
+					if ( SamePath( source, destination ) )
+					{
+						// One file under a spelling the volume folds. It reads the target as taken, because the target
+						// is the file, so the rename goes through a name that collides with nothing
+						if ( move ) MoveToSpelling( source, destination );
+					}
+					else if ( move )
+					{
+						File.Move( source, destination, overwrite );
+					}
+					else
+					{
+						File.Copy( source, destination, overwrite );
+					}
 				}
 
 				var obsolete = move ? component.Sources.Concat( component.Targets ) : component.Targets;
@@ -482,6 +494,25 @@ public static partial class EditorUtility
 		}
 
 		return true;
+	}
+
+	/// <summary>
+	/// Rename a file to the same name spelled differently. On a volume that folds case the target reads as taken - it
+	/// is the file being moved - so the move goes through a name that collides with nothing.
+	/// </summary>
+	static void MoveToSpelling( string source, string destination )
+	{
+		var temporary = $"{source}.{Guid.NewGuid():N}.rename";
+		File.Move( source, temporary );
+		try
+		{
+			File.Move( temporary, destination );
+		}
+		catch
+		{
+			File.Move( temporary, source );
+			throw;
+		}
 	}
 
 	/// <summary>
