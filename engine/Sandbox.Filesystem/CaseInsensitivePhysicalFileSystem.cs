@@ -69,6 +69,9 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 
 	private static readonly Lazy<CaseInsensitivePhysicalFileSystem> _shared = new( () => new CaseInsensitivePhysicalFileSystem() );
 
+	/// <summary>Whether <paramref name="path"/> is on disk with exactly the spelling given.</summary>
+	private static bool Exists( string path ) => File.Exists( path ) || Directory.Exists( path );
+
 	/// <summary>
 	/// Resolve a directory for a path the engine derived to the spelling the disk uses, assuming it is already there. One
 	/// that isn't is said so: making it would leave a lowercased twin of the real directory, and the two differ on a
@@ -106,12 +109,27 @@ internal sealed class CaseInsensitivePhysicalFileSystem : WatchedPhysicalFileSys
 			return path;
 
 		if ( _resolvedPathCache.TryGetValue( path, out var cached ) )
-			return cached;
+		{
+			// A name that appears later with exactly this spelling is the real one: an alias cached before it existed
+			// must not win over it. Only paid when the cached answer isn't the path itself.
+			if ( string.Equals( cached, path, StringComparison.Ordinal ) || !Exists( path ) )
+				return cached;
+
+			_resolvedPathCache[path] = path;
+			return path;
+		}
 
 		if ( _missCache.TryGetValue( path, out var miss ) )
 		{
 			if ( miss.Deepest.IsCached( this ) && miss.Deepest.IsCurrent() )
-				return miss.Resolved;
+			{
+				if ( string.Equals( miss.Resolved, path, StringComparison.Ordinal ) || !Exists( path ) )
+					return miss.Resolved;
+
+				_missCache.TryRemove( path, out _ );
+				_resolvedPathCache[path] = path;
+				return path;
+			}
 
 			_missCache.TryRemove( path, out _ );
 		}
