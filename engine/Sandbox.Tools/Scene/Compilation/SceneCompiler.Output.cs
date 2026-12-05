@@ -229,7 +229,9 @@ internal static partial class SceneCompiler
 	{
 		if ( asset is null || asset.IsDeleted ) return false;
 		if ( !string.Equals( asset.AssetType?.FileExtension, "scene", StringComparison.OrdinalIgnoreCase ) ) return false;
-		return AssetSystem.SourceSpellingDiffersFromIdentity( asset );
+
+		// Only where the filesystem won't fold case for native: Windows and macOS open the identity spelling themselves
+		return OperatingSystem.IsLinux() && AssetSystem.SourceSpellingDiffersFromIdentity( asset );
 	}
 
 	/// <summary>
