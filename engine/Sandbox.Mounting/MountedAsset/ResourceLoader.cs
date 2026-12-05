@@ -46,7 +46,7 @@ public abstract class ResourceLoader
 	/// </summary>
 	public string RelativePath
 	{
-		get => field ??= Path[_relativeStart..];
+		get => field ??= _authoredPath[_relativeStart..];
 		private set;
 	}
 
@@ -55,11 +55,14 @@ public abstract class ResourceLoader
 	/// </summary>
 	public string Name
 	{
-		get => field ??= System.IO.Path.GetFileNameWithoutExtension( Path.AsSpan( _relativeStart ) ).ToString();
+		get => field ??= System.IO.Path.GetFileNameWithoutExtension( _authoredPath.AsSpan( _relativeStart ) ).ToString();
 		private set;
 	}
 
 	int _relativeStart;
+
+	/// <summary>The path as the mount spelled it, which <see cref="RelativePath"/> shows.</summary>
+	string _authoredPath;
 
 	/// <summary>
 	/// General tags. Anything you want to do that doesn't fit into the flags.
@@ -138,7 +141,9 @@ public abstract class ResourceLoader
 	{
 		Mount = mount;
 		IsShutdown = false;
-		Path = path;
+		// The spelling is kept for display; the path is the identity, and identities are lowercase
+		_authoredPath = path;
+		Path = path.ToLowerInvariant();
 		_relativeStart = relativeStart;
 		RelativePath = null;
 		Name = null;
