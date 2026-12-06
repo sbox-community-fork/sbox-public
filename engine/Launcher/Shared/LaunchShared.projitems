@@ -12,6 +12,7 @@
   <ItemGroup>
     <Compile Include="$(MSBuildThisFileDirectory)Startup.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)LauncherEnvironment.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)LaunchEnvironment.cs" />
   </ItemGroup>
   <ItemGroup>
     <!-- Each gen0 GC scans the multi-GB old heap's cards (12-55 ms), so the 8 MB default budget paused the game every few seconds -->

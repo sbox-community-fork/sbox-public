@@ -50,7 +50,9 @@ internal sealed partial class OwnedProcess
 		foreach ( var argument in arguments )
 			start.ArgumentList.Add( argument );
 
-		ApplyLinuxEngineEnvironment( start, directory );
+		// The engine's own HarfBuzz, X11 for Qt and SDL - the same environment every engine entry point
+		// applies to itself (see LaunchEnvironment), so a child the CLI owns gets it too.
+		LaunchEnvironment.Apply( start, Path.Combine( directory, "bin", "linuxsteamrt64" ) );
 
 		var process = new Process { StartInfo = start };
 
@@ -82,37 +84,6 @@ internal sealed partial class OwnedProcess
 			sessionId = process.Id;
 
 		return process;
-	}
-
-	/// <summary>
-	/// What ampersand/apps/_common.sh does for hand launches, applied to the child only:
-	/// the engine ships its own HarfBuzz (SkiaSharp) but Qt's xcb plugin pulls the system
-	/// one through fontconfig, and glibc aborts freeing across the two - so the engine
-	/// copy preloads first. The loader also needs the native dir, and only the xcb Qt
-	/// plugin ships, so Qt and SDL pin to X11. The script stays source of truth.
-	/// </summary>
-	static void ApplyLinuxEngineEnvironment( ProcessStartInfo start, string engineDirectory )
-	{
-		if ( !OperatingSystem.IsLinux() )
-			return;
-
-		var native = Path.Combine( engineDirectory, "bin", "linuxsteamrt64" );
-		var harfbuzz = Path.Combine( native, "libHarfBuzzSharp.so" );
-
-		if ( File.Exists( harfbuzz ) )
-			Prepend( start, "LD_PRELOAD", harfbuzz );
-
-		if ( Directory.Exists( native ) )
-			Prepend( start, "LD_LIBRARY_PATH", native );
-
-		start.Environment["QT_QPA_PLATFORM"] = "xcb";
-		start.Environment["SDL_VIDEO_DRIVER"] = "x11";
-	}
-
-	static void Prepend( ProcessStartInfo start, string name, string value )
-	{
-		var existing = Environment.GetEnvironmentVariable( name );
-		start.Environment[name] = string.IsNullOrEmpty( existing ) ? value : $"{value}:{existing}";
 	}
 
 	void KillLinuxTree()
