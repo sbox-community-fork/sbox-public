@@ -12,6 +12,7 @@
   <ItemGroup>
     <Compile Include="$(MSBuildThisFileDirectory)Startup.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)LauncherEnvironment.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)LaunchEnvironment.cs" />
   </ItemGroup>
   <ItemGroup>
     <!--
