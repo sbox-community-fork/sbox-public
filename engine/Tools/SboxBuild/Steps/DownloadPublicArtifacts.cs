@@ -61,6 +61,11 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 			var requireMatchingNativeInputs = nativeBinariesOnly && !string.IsNullOrEmpty( Environment.GetEnvironmentVariable( "GITHUB_BASE_REF" ) );
 
 			ArtifactManifest manifest = null;
+
+			// A manifest's native binaries were built against that commit's interop definitions. One whose definitions differ
+			// from this checkout's restores binaries the managed side can't talk to (igen_engine reports the two hashes), so
+			// the first manifest found is only a fallback: a candidate whose definitions are ours is what we're after.
+			ArtifactManifest fallback = null;
 			for ( var candidateIndex = 0; candidateIndex < commitCandidates.Count; candidateIndex++ )
 			{
 				var candidate = commitCandidates[candidateIndex];
@@ -84,9 +89,19 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 					continue;
 				}
 
+				fallback ??= candidateManifest;
+
+				if ( !DefinitionsMatch( candidate ) )
+				{
+					Log.Detail( $"Definitions differ from {candidate}'s; keeping its manifest as a fallback." );
+					continue;
+				}
+
 				manifest = candidateManifest;
 				break;
 			}
+
+			manifest ??= fallback;
 
 			if ( manifest is null )
 			{
@@ -200,6 +215,16 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 				var destination = Path.GetFullPath( Path.Combine( repoRoot, relative ) );
 				if ( Path.IsPathRooted( relative ) || relative.Contains( ':' ) || !destination.StartsWith( rootPrefix, pathComparison ) )
 					throw new InvalidOperationException( $"Artifact path is outside the repository: '{entry.Path}'." );
+
+				if ( IsCompiledOutput( artifactPath ) && File.Exists( destination ) )
+				{
+					// Compiled outputs are owned by the local toolchain once seeded: refresh
+					// the state snapshot, never regress the bytes. Genuine staleness against
+					// changed sources is the fingerprint system's job and self-heals there.
+					newState[entry.Path] = Snapshot( entry, destination );
+					Interlocked.Increment( ref skippedCount );
+					return;
+				}
 
 				if ( knownState.TryGetValue( entry.Path, out var known ) && IsUnchanged( destination, known, entry ) )
 				{
@@ -403,6 +428,25 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 		}
 
 		return commits;
+	}
+
+	/// <summary>
+	/// Whether a commit's interop definitions are this checkout's: what the generated bindings hash, and so what the native
+	/// binaries in its manifest were built against.
+	/// </summary>
+	private static bool DefinitionsMatch( string commit )
+	{
+		var changed = false;
+		var success = Utility.RunProcess(
+			"git",
+			$"diff --name-only --no-renames --no-ext-diff {commit} HEAD -- engine/Definitions engine/manifest.def",
+			onDataReceived: ( _, e ) =>
+			{
+				if ( !string.IsNullOrWhiteSpace( e.Data ) )
+					changed = true;
+			} );
+
+		return success && !changed;
 	}
 
 	private static ArtifactManifest DownloadManifest( HttpClient httpClient, string baseUrl, string commitHash )
@@ -613,6 +657,22 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 			return false;
 
 		return info.LastWriteTimeUtc.Ticks == known.ModifiedTicks;
+	}
+
+	/// <summary>
+	/// Compiled asset outputs (<c>*.*_c</c>, mirroring the uploader glob in
+	/// <see cref="SyncPublicRepo"/>) are owned by the local toolchain once seeded:
+	/// restoring them from the CDN would regress locally compiled results. Compiled
+	/// shaders are not: <see cref="IsCompiledShader"/> decides those, as the renderer
+	/// is what changes when they do.
+	/// </summary>
+	private static bool IsCompiledOutput( string artifactPath )
+	{
+		var file = artifactPath.Replace( '\\', '/' );
+		var slash = file.LastIndexOf( '/' );
+		file = slash < 0 ? file : file[(slash + 1)..];
+		return file.Contains( '.' ) && file.EndsWith( "_c", StringComparison.OrdinalIgnoreCase )
+			&& !artifactPath.EndsWith( ".shader_c", StringComparison.OrdinalIgnoreCase );
 	}
 
 	/// <summary>

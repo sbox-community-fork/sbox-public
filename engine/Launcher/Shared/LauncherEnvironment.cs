@@ -78,6 +78,12 @@ public static class LauncherEnvironment
 		ManagedDllPath = $"{GamePath}/bin/managed/";
 		var nativeDllPath = $"{GamePath}/bin/{PlatformName}/";
 
+		// On Linux, put this process in the environment the engine needs - the HarfBuzz copy the editor's
+		// Qt would otherwise fight with, and X11 for Qt and SDL. It re-executes itself once when it isn't
+		// there yet, so everything the engine starts inherits it; ampersand's apps/_common.sh did this
+		// from outside, and this is what replaces it. Nothing to do on other platforms.
+		LaunchEnvironment.ApplyToSelf( nativeDllPath );
+
 		// make the game dir our current dir
 		Environment.CurrentDirectory = GamePath;
 

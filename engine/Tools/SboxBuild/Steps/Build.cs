@@ -53,6 +53,10 @@ internal static class Build
 
 		if ( !skipManaged )
 			yield return ("Managed", new BuildManaged( clean ).Run);
+
+		// Last, and outside every skip: it writes into the native folder the stages above stage, and
+		// the launches preload it from there. Cheap, Linux only, and a no-op once it is current.
+		yield return ("Casefold", new BuildCasefold().Run);
 	}
 
 	internal static bool IsPublicSourceDistribution()

@@ -36,6 +36,7 @@ internal class Program
 		AddNvPatchCommand( rootCommand );
 		AddSignBinariesCommand( rootCommand );
 		AddBuildAddonsCommand( rootCommand );
+		AddBuildCasefoldCommand( rootCommand );
 		AddBuildMountCommand( rootCommand );
 		AddUploadSymbolsCommand( rootCommand );
 		AddUploadDocsCommand( rootCommand );
@@ -342,6 +343,13 @@ internal class Program
 	{
 		var cmd = new Command( "build-addons", "Build addons and menu" );
 		cmd.SetHandler( () => { Environment.ExitCode = (int)new BuildAddons().Run(); } );
+		rootCommand.Add( cmd );
+	}
+
+	private static void AddBuildCasefoldCommand( RootCommand rootCommand )
+	{
+		var cmd = new Command( "build-casefold", "Build the Linux casefold shim the launches preload" );
+		cmd.SetHandler( () => { Environment.ExitCode = (int)new BuildCasefold().Run(); } );
 		rootCommand.Add( cmd );
 	}
 
