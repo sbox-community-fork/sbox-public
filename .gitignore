@@ -30,6 +30,9 @@
 !*.hlsl
 !*.hlsli
 
+# Native source we build ourselves - the Linux casefold shim
+!engine/Support/casefold/casefold.c
+
 # Text files
 !*.txt
 !*.md

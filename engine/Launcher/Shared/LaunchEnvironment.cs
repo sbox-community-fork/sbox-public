@@ -23,12 +23,24 @@ namespace Sandbox;
 /// the editor's SDL windows are hosted in, and clicked through, its Qt widgets.
 /// </para>
 /// <para>
+/// The casefold shim is the third one: the compiled content we download carries references baked on
+/// a case-insensitive filesystem, so the native resource system asks for a spelling the extracted
+/// tree does not have. It is built into the native folder by <c>build-casefold</c> and folded in
+/// here; without it the citizen assets that matter most simply miss.
+/// </para>
+/// <para>
 /// Set <c>SBOX_SKIP_LAUNCH_ENV</c> to keep the caller's environment as it is - for chasing a launch
 /// problem without the re-exec in the way.
 /// </para>
 /// </summary>
 internal static class LaunchEnvironment
 {
+	/// <summary>
+	/// Set this to launch without the casefold shim - for telling a case problem apart from anything
+	/// else. The shim only folds reads of paths the native engine could not open as spelled.
+	/// </summary>
+	const string SkipCasefoldVariable = "SBOX_SKIP_CASEFOLD";
+
 	/// <summary>
 	/// Prevents the re-exec. Only read by <see cref="ApplyToSelf"/>.
 	/// </summary>
@@ -54,9 +66,22 @@ internal static class LaunchEnvironment
 
 		var native = Path.TrimEndingDirectorySeparator( Path.GetFullPath( nativeDirectory ) );
 
+		// One LD_PRELOAD, first entry first. HarfBuzz has to come before everything so a single
+		// implementation of its symbols wins (see the class comment), and the casefold shim answers for
+		// content whose references were baked with another spelling. Two entries would overwrite each
+		// other, since each is composed from the environment rather than from the one before it.
+		var preloads = new List<string>( 2 );
+
 		var harfbuzz = Path.Combine( native, "libHarfBuzzSharp.so" );
 		if ( File.Exists( harfbuzz ) )
-			values.Add( ("LD_PRELOAD", Prepend( "LD_PRELOAD", harfbuzz )) );
+			preloads.Add( harfbuzz );
+
+		var casefold = Path.Combine( native, "libcasefold.so" );
+		if ( File.Exists( casefold ) && string.IsNullOrEmpty( Environment.GetEnvironmentVariable( SkipCasefoldVariable ) ) )
+			preloads.Add( casefold );
+
+		if ( preloads.Count > 0 )
+			values.Add( ("LD_PRELOAD", Prepend( "LD_PRELOAD", [.. preloads] )) );
 
 		if ( Directory.Exists( native ) )
 			values.Add( ("LD_LIBRARY_PATH", Prepend( "LD_LIBRARY_PATH", native )) );
@@ -74,25 +99,26 @@ internal static class LaunchEnvironment
 	}
 
 	/// <summary>
-	/// The variable with <paramref name="value"/> first and no second copy of it, so composing twice
-	/// gives the same answer - which is what tells <see cref="ApplyToSelf"/> there is nothing to do.
+	/// The variable with <paramref name="values"/> in front, in the order given, and no second copy of
+	/// any of them, so composing twice gives the same answer - which is what tells
+	/// <see cref="ApplyToSelf"/> there is nothing to do.
 	/// </summary>
-	static string Prepend( string name, string value )
+	static string Prepend( string name, params string[] values )
 	{
 		var existing = Environment.GetEnvironmentVariable( name );
-		if ( string.IsNullOrEmpty( existing ) )
-			return value;
 
-		var kept = existing.Split( ':', StringSplitOptions.RemoveEmptyEntries )
-			.Where( x => !string.Equals( x, value, StringComparison.Ordinal ) )
-			.ToList();
+		var kept = string.IsNullOrEmpty( existing )
+			? new List<string>()
+			: existing.Split( ':', StringSplitOptions.RemoveEmptyEntries )
+				.Where( x => !values.Contains( x, StringComparer.Ordinal ) )
+				.ToList();
 
-		// Ours was all there was: both spellings of "just this" have to come out the same, or asking a second
+		// Ours was all there was: both spellings of "just these" have to come out the same, or asking a second
 		// time would look like a change and the process would re-execute itself forever
 		if ( kept.Count == 0 )
-			return value;
+			return string.Join( ':', values );
 
-		return $"{value}:{string.Join( ':', kept )}";
+		return $"{string.Join( ':', values )}:{string.Join( ':', kept )}";
 	}
 
 	/// <summary>
