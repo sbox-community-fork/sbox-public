@@ -1,0 +1,118 @@
+name: Nightly
+
+# Rebuilds the disposable `nightly` branch as Facepunch/sbox-public master with
+# the community commits currently on `master` replayed on top.
+# Also refreshes the read-only `upstream` mirror branch.
+#
+# `nightly` is force-pushed. Never base work on it.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-rebase
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/Facepunch/sbox-public.git
+  UPSTREAM_BRANCH: master
+
+jobs:
+  nightly:
+    if: github.repository == 'sbox-community-fork/sbox-public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure git
+        run: |
+          set -euo pipefail
+          git config user.name "sbox-community-bot"
+          git config user.email "sbox-community-bot@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if git fetch --no-tags "$UPSTREAM_URL" "$UPSTREAM_BRANCH"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "upstream fetch failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep $(( attempt * 10 ))
+          done
+          echo "UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_ENV"
+
+      - name: Refresh upstream mirror
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          auth_url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch "$auth_url" refs/heads/upstream:refs/remotes/origin/upstream || true
+          if git rev-parse --verify --quiet refs/remotes/origin/upstream >/dev/null; then
+            git push --force-with-lease="refs/heads/upstream:$(git rev-parse refs/remotes/origin/upstream)" "$auth_url" "$UPSTREAM_SHA:refs/heads/upstream"
+          else
+            git push "$auth_url" "$UPSTREAM_SHA:refs/heads/upstream"
+          fi
+
+      - name: Rebase master onto upstream
+        run: |
+          set -euo pipefail
+          master_sha="$(git rev-parse master)"
+          echo "MASTER_SHA=$master_sha" >> "$GITHUB_ENV"
+          base="$(git merge-base "$UPSTREAM_SHA" master)"
+          if [ "$base" = "$UPSTREAM_SHA" ]; then
+            echo "master is already based on upstream"
+            exit 0
+          fi
+          if ! git rebase --rebase-merges --onto "$UPSTREAM_SHA" "$base" master; then
+            git rebase --abort || true
+            echo "rebase conflict: nightly not updated" >&2
+            exit 1
+          fi
+
+      - name: Verify nightly shape
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD
+          git log --oneline --decorate -6
+
+      - name: Push nightly and tag
+        run: |
+          set -euo pipefail
+          auth_url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch "$auth_url" refs/heads/nightly:refs/remotes/origin/nightly || true
+          if git rev-parse --verify --quiet refs/remotes/origin/nightly >/dev/null; then
+            git push --force-with-lease="refs/heads/nightly:$(git rev-parse refs/remotes/origin/nightly)" "$auth_url" "HEAD:refs/heads/nightly"
+          else
+            git push "$auth_url" "HEAD:refs/heads/nightly"
+          fi
+
+          tag="nightly-$(date -u +%Y%m%d)"
+          git tag -f -a "$tag" -m "upstream=$UPSTREAM_SHA master=$MASTER_SHA run=${{ github.run_id }}" HEAD
+          git push --force "$auth_url" "refs/tags/$tag"
+          echo "nightly at $(git rev-parse HEAD), upstream $UPSTREAM_SHA, tag $tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify failure
+        if: failure()
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+        run: |
+          if [ -n "${NTFY_URL:-}" ]; then
+            curl -fsS -H "Title: sbox nightly failed" -H "Tags: warning" \
+              -d "Nightly rebase failed; nightly not updated. ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+              "$NTFY_URL"
+          fi
