@@ -79,8 +79,20 @@ jobs:
             exit 0
           fi
           if ! git rebase --rebase-merges --onto "$UPSTREAM_SHA" "$base" master; then
+            failing="$(git rev-parse --verify REBASE_HEAD 2>/dev/null || true)"
+            subject="$(git log -1 --format='%h %s' "${failing:-HEAD}" 2>/dev/null || true)"
+            {
+              echo "### Nightly rebase conflict"
+              echo
+              echo "- failing commit: ${subject:-unknown}"
+              echo "- upstream: $UPSTREAM_SHA"
+              echo
+              echo '```'
+              git status --porcelain=v1 2>/dev/null || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "REBASE_FAILED_COMMIT=$subject" >> "$GITHUB_ENV"
             git rebase --abort || true
-            echo "rebase conflict: nightly not updated" >&2
             exit 1
           fi
 
@@ -113,6 +125,6 @@ jobs:
         run: |
           if [ -n "${NTFY_URL:-}" ]; then
             curl -fsS -H "Title: sbox nightly failed" -H "Tags: warning" \
-              -d "Nightly rebase failed; nightly not updated. ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+              -d "Nightly failed at ${REBASE_FAILED_COMMIT:-unknown}; nightly not updated. ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
               "$NTFY_URL"
           fi
