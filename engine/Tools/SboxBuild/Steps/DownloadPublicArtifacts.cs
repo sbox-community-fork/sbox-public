@@ -133,7 +133,9 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 			var repoRoot = Path.TrimEndingDirectorySeparator( Path.GetFullPath( Directory.GetCurrentDirectory() ) );
 			// A binaries-only restore touches no compiled assets
 			var recorded = nativeBinariesOnly ? [] : ContentRoots.RecordedOutputs( Path.Combine( repoRoot, "game" ) );
-			return DownloadArtifacts( httpClient, manifest, repoRoot, IsWanted, recorded );
+			var restored = DownloadArtifacts( httpClient, manifest, repoRoot, IsWanted, recorded );
+			EnsureToolsAreExecutable( Path.Combine( repoRoot, "game", "bin", NativePlatform.Current.DirectoryName ) );
+			return restored;
 		}
 		catch ( AggregateException ex )
 		{
@@ -148,6 +150,49 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 		{
 			Log.Error( $"Public artifact download failed with error: {ex}" );
 			return ExitCode.Failure;
+		}
+	}
+
+	/// <summary>
+	/// A manifest hashes content and says nothing about how a file runs, so a restored tool lands as
+	/// plain bytes: 0644, and every spawn of it fails with a permission error. Shared libraries are
+	/// dlopen'ed and need no bit, so this is the ELF images that aren't libraries.
+	/// </summary>
+	private static void EnsureToolsAreExecutable( string directory )
+	{
+		if ( !OperatingSystem.IsLinux() || !Directory.Exists( directory ) )
+			return;
+
+		Span<byte> magic = stackalloc byte[4];
+
+		foreach ( var path in Directory.EnumerateFiles( directory, "*", SearchOption.AllDirectories ) )
+		{
+			var name = Path.GetFileName( path );
+
+			// libfoo.so, libSDL3.so.0, plugin bundles - all loaded, never spawned.
+			if ( name.Contains( ".so", StringComparison.OrdinalIgnoreCase ) )
+				continue;
+
+			try
+			{
+				var mode = File.GetUnixFileMode( path );
+				if ( (mode & UnixFileMode.UserExecute) != 0 )
+					continue;
+
+				using ( var stream = File.OpenRead( path ) )
+				{
+					if ( stream.Read( magic ) < magic.Length )
+						continue;
+				}
+
+				if ( magic[0] != 0x7f || magic[1] != 'E' || magic[2] != 'L' || magic[3] != 'F' )
+					continue;
+
+				File.SetUnixFileMode( path, mode | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute );
+				Log.Detail( $"Restored the execute bit on {name}." );
+			}
+			catch ( IOException ) { }
+			catch ( UnauthorizedAccessException ) { }
 		}
 	}
 
