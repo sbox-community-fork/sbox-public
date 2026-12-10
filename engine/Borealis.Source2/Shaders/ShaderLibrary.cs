@@ -272,13 +272,19 @@ public sealed class ShaderLibrary : IDisposable
 	readonly Dictionary<string, byte[]> added = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>
-	/// Replace the shader at <paramref name="path"/>. Returns false if its compiled hash is unchanged.
+	/// Replace the shader at <paramref name="path"/>. Returns false if its compiled hash is unchanged, and for a
+	/// Slang compile (<see cref="IsSlangCompile"/>): an <c>SLGC</c> is a module, not a vfx resource, so there is
+	/// nothing for this table to hold and the device reads it from its file (<see cref="LookUp"/> →
+	/// <see cref="IShaderModules.Describe"/>). Reading it here would fail on its header (SLGC format 7 against
+	/// the resource header 12) and cost the compile, not the shader — but a caller that hands one over is
+	/// usually a missing <c>result.Slang</c> guard.
 	/// </summary>
 	public bool Add( string path, byte[] compiled )
 	{
 		ArgumentNullException.ThrowIfNull( compiled );
 		var key = path.Replace( '\\', '/' );
 		if ( key.EndsWith( "_c", StringComparison.OrdinalIgnoreCase ) ) key = key[..^2];
+		if ( IsSlangCompile( compiled ) ) return false;
 		var hash = System.Security.Cryptography.SHA256.HashData( compiled );
 		lock ( files )
 		{
@@ -399,13 +405,20 @@ public sealed class ShaderLibrary : IDisposable
 		{
 			using var stream = File.OpenRead( path );
 			Span<byte> start = stackalloc byte[4];
-			return stream.Read( start ) == 4 && start[0] == (byte)'S' && start[1] == (byte)'L' && start[2] == (byte)'G' && start[3] == (byte)'C';
+			return stream.Read( start ) == 4 && IsSlangCompile( start );
 		}
 		catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException )
 		{
 			return false;
 		}
 	}
+
+	/// <summary>
+	/// Whether these bytes are a Slang compile (<c>SLGC</c>) rather than a vfx resource: the same test
+	/// <see cref="StartsSlgc"/> makes of a file, for bytes already in memory (<see cref="Add"/>).
+	/// </summary>
+	internal static bool IsSlangCompile( ReadOnlySpan<byte> compiled ) =>
+		compiled.Length >= 4 && compiled[0] == (byte)'S' && compiled[1] == (byte)'L' && compiled[2] == (byte)'G' && compiled[3] == (byte)'C';
 
 	/// <summary>
 	/// Told once for each shader that won't load (one an older engine compiled that nothing recompiles, or whose recompile

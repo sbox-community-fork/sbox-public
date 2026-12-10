@@ -415,7 +415,9 @@ static class StartupLoadProject
 			var result = await ShaderCompile.Compile( sourcePath, asset.RelativePath, options, default );
 			if ( !result.Success ) ShaderCompiles.Failed( sourcePath, result );
 
-			if ( result.Success && !result.Skipped )
+			// Not for an SLGC compile: native reads an SLGC .shader_c as a vfx resource and fails ("Invalid header
+			// version"). The device resolves a Slang compile from its file (ShaderLibrary.LookUp) instead.
+			if ( result.Success && !result.Skipped && !result.Slang )
 			{
 				// Resident shaders may still have combo offsets from before the compiled file was rewritten.
 				// Reload them before any further asset loading can use those offsets against the new file.
