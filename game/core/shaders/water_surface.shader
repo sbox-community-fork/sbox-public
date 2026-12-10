@@ -32,6 +32,15 @@ public struct Water : ISurface
 
 	[Group( "Refraction" ), Range( 0, 10 )] float RefractionStrength = 1;
 
+	// Engine-written, per view, on this body's own copy of the material (WaterBody.Refraction): the scene it captured under
+	// the surface, that capture's viewport, whether the capture already holds the scene's fog, and whether there is one.
+	// They win over the older draw attributes (a material makes them deterministic), which the flat route still writes.
+	// No Group keeps them out of the material editor: no .vmat sets them.
+	Texture2D RefractionCaptureTexture;
+	float4 RefractionCaptureViewport = float4( 0, 0, 1, 1 );
+	bool RefractionCaptureHasSceneFog = true;
+	bool RefractionCaptureEnabled;
+
 	// Detail normals are linear tangent-space normals. DetailScale is the largest layer's width in inches.
 	[Group( "Detail" )] Texture2D DetailNormal;
 	[Group( "Detail" ), Range( 1, 4096 )] float DetailScale = 376.988;
@@ -178,12 +187,20 @@ public struct Water : ISurface
 		if ( underwater && ReflectionEnabled ) undersideReflection = lighting.ScreenReflection( o.Roughness );
 		float fresnel = WaterFresnel( saturate( dot( o.Normal, view ) ), underwater );
 		float reflectedCoverage = ReflectionEnabled ? fresnel * ( underwater ? saturate( undersideReflection.a ) : 1 ) : 0;
-		float transmission = HasRefractionTexture ? 1 - saturate( underwater ? UndersideOpacity : Opacity ) : 0;
+		// The body's own capture, on its material, wins over the older draw attribute the flat route writes (deterministic:
+		// a material that sets both takes its own).
+		bool hasRefraction = RefractionCaptureEnabled || HasRefractionTexture;
+		float4 refractionViewport = RefractionCaptureEnabled ? RefractionCaptureViewport : RefractionViewport;
+		bool refractionHasSceneFog = RefractionCaptureEnabled ? RefractionCaptureHasSceneFog : RefractionHasSceneFog;
+		float transmission = hasRefraction ? 1 - saturate( underwater ? UndersideOpacity : Opacity ) : 0;
 		float3 refraction = 0;
-		if ( HasRefractionTexture )
+		if ( hasRefraction )
 		{
 			float2 refractUv = clamp( uv + distortion * RefractionStrength * ( underwater ? 2.0 : 0.25 ), 0.001, 0.999 );
-			refraction = RefractionTexture.SampleLevel( WaterBilinearClamp, RefractionViewport.xy + refractUv * RefractionViewport.zw, 0 ).rgb;
+			float2 captureUv = refractionViewport.xy + refractUv * refractionViewport.zw;
+			refraction = RefractionCaptureEnabled
+				? RefractionCaptureTexture.SampleLevel( WaterBilinearClamp, captureUv, 0 ).rgb
+				: RefractionTexture.SampleLevel( WaterBilinearClamp, captureUv, 0 ).rgb;
 		}
 
 		float3 coveredColor = ( underwater ? UndersideColor : SurfaceColor ) * ( 1 - transmission ) * ( 1 - overlay.a ) + overlay.rgb;
@@ -255,8 +272,8 @@ public struct Water : ISurface
 		float3 reflectedCoverageColor = captureWeight * selectedFactor;
 		float3 remote = transmitted + reflectedCapture;
 		float3 remoteCoverage = transmittedCoverage + reflectedCoverageColor;
-		float3 foggedRemote = ( RefractionHasSceneFog ? transmitted : 0 ) + reflectedCapture;
-		float3 foggedCoverage = ( RefractionHasSceneFog ? transmittedCoverage : 0 ) + reflectedCoverageColor;
+		float3 foggedRemote = ( refractionHasSceneFog ? transmitted : 0 ) + reflectedCapture;
+		float3 foggedCoverage = ( refractionHasSceneFog ? transmittedCoverage : 0 ) + reflectedCoverageColor;
 		float3 scatter = lighting.Fog( 0 );
 		float3 fogTransmission = lighting.Fog( 1 ) - scatter;
 		float3 foggedColor = fogTransmission * ( color - foggedRemote ) + scatter * ( 1 - foggedCoverage ) + foggedRemote;

@@ -18,6 +18,30 @@ public sealed partial class WaterBody
 	internal static bool Refraction { get; set; } = true;
 
 	/// <summary>
+	/// The material this body's surface draws with while it captures refraction: a copy of its own, because the capture is
+	/// written on the material every view (<see cref="RefractionCapture.DrawView"/>) and a material two bodies share would
+	/// show one body's capture on the other. Null while nothing captures, where the surface draws its assigned material.
+	/// </summary>
+	internal Material RefractionMaterial
+	{
+		get
+		{
+			var source = ActiveMaterial;
+			if ( source is null ) return null;
+			if ( ReferenceEquals( source, _refractionMaterialOf ) ) return _refractionMaterial;
+
+			// A copy this one replaces goes at the end of the frame, after the draws that still hold it
+			_refractionMaterial?.ReleaseCopy();
+			_refractionMaterial = source.CreateCopy();
+			_refractionMaterialOf = source;
+			return _refractionMaterial;
+		}
+	}
+
+	Material _refractionMaterial;
+	Material _refractionMaterialOf;
+
+	/// <summary>
 	/// Immutable to the drawing thread: the scene's preparation updates this after joining the previous draw.
 	/// The command list keeps this instance, not the live component or its camera.
 	/// </summary>
@@ -34,6 +58,15 @@ public sealed partial class WaterBody
 		int downsample;
 		FogSetup? aboveFog;
 
+		/// <summary>The material writes go on: this body's own copy, which carries nothing until it's written.</summary>
+		Material material;
+
+		// What the last write said. A write rebuilds the renderer's record of the material, and a bucket whose records churn
+		// is drawn CPU-driven (GpuDriven's LeftCpuDriven), so a view that captured the same thing again writes nothing.
+		Texture capturedTexture;
+		Vector4 capturedViewport;
+		bool capturedSceneFog, capturedEnabled;
+
 		public RefractionCapture( string surfaceTag )
 		{
 			exclusions = new TagSet( [surfaceTag] );
@@ -48,6 +81,7 @@ public sealed partial class WaterBody
 			var material = water.ActiveMaterial;
 			aboveVisible = Refraction && MaterialOpacity( material, false ) < 1;
 			belowVisible = Refraction && MaterialOpacity( material, true ) < 1;
+			this.material = aboveVisible || belowVisible ? water.RefractionMaterial : null;
 			if ( !aboveVisible && !belowVisible ) return;
 
 			origin = water.SurfaceOrigin;
@@ -69,12 +103,20 @@ public sealed partial class WaterBody
 			var attributes = Graphics.Attributes;
 			attributes.Set( "HasRefractionTexture", false );
 			if ( (!aboveVisible && !belowVisible)
-				|| !SceneRenderer.Current.TryGetCurrentView( out var view ) || view.Capture ) return;
+				|| !SceneRenderer.Current.TryGetCurrentView( out var view ) || view.Capture )
+			{
+				Clear();
+				return;
+			}
 
 			var eye = rotation.Inverse * (view.Transform.Position - origin);
 			var surface = height > 0 ? WaterWaveMath.Sample( eye, waves, height, steepness, waveTime, out _ ) : 0;
 			bool below = surface > eye.z;
-			if ( below ? !belowVisible : !aboveVisible ) return;
+			if ( below ? !belowVisible : !aboveVisible )
+			{
+				Clear();
+				return;
+			}
 
 			FogSetup? fog = below ? default( FogSetup ) : aboveFog;
 			var setup = new ViewSetup
@@ -108,12 +150,62 @@ public sealed partial class WaterBody
 
 			var (width, heightPixels) = RenderTarget.ScaleDownSize( view.Size, downsample );
 			var target = RenderTarget.GetCaptureTemporary( width, heightPixels, ImageFormat.RGBA16161616F, ImageFormat.None, "Water refraction" );
-			if ( !view.Camera.RenderToTexture( target.ColorTarget, null, setup, out var capture ) ) return;
+			if ( !view.Camera.RenderToTexture( target.ColorTarget, null, setup, out var capture ) )
+			{
+				Clear();
+				return;
+			}
 
+			// The flat route's module reads these draw attributes
 			attributes.Set( "RefractionTexture", target.ColorTarget );
 			attributes.Set( "RefractionViewport", capture.Viewport );
 			attributes.Set( "RefractionHasSceneFog", fog is null );
 			attributes.Set( "HasRefractionTexture", true );
+
+			// The surface reads its material, not the draw attribute set: a draw attribute never reaches a surface's pixel
+			// stage, so the capture is written on this body's own material, where its draw reads it.
+			Write( target.ColorTarget, capture.Viewport, fog is null );
+		}
+
+		/// <summary>
+		/// Write the capture on the material, field by field and only where it differs from the last write: each write
+		/// rebuilds the renderer's record of the material, and a record that churns every view drops the water's bucket to
+		/// CPU-driven (GpuDriven's LeftCpuDriven).
+		/// </summary>
+		void Write( Texture texture, Vector4 viewport, bool sceneFog )
+		{
+			if ( material is null ) return;
+			if ( capturedTexture != texture )
+			{
+				material.Set( "RefractionCaptureTexture", texture );
+				capturedTexture = texture;
+			}
+
+			if ( !capturedViewport.Equals( viewport ) )
+			{
+				material.Set( "RefractionCaptureViewport", viewport );
+				capturedViewport = viewport;
+			}
+
+			if ( capturedSceneFog != sceneFog )
+			{
+				material.Set( "RefractionCaptureHasSceneFog", sceneFog );
+				capturedSceneFog = sceneFog;
+			}
+
+			if ( !capturedEnabled )
+			{
+				material.Set( "RefractionCaptureEnabled", true );
+				capturedEnabled = true;
+			}
+		}
+
+		/// <summary>Say the material has no capture for this view, once, so the surface hides its bed rather than keep another view's.</summary>
+		void Clear()
+		{
+			if ( material is null || !capturedEnabled ) return;
+			material.Set( "RefractionCaptureEnabled", false );
+			capturedEnabled = false;
 		}
 	}
 }
