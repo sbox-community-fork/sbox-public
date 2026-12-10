@@ -330,6 +330,16 @@ public class NetworkTest
 		Assert.IsTrue( local.Scale.AlmostEqual( expected.Scale ), $"Scale was {local.Scale}" );
 	}
 
+	private sealed class ClientTickCamera : Component, ICameraModifier
+	{
+		void ICameraModifier.ModifyCamera( CameraComponent camera, ref CameraView view )
+		{
+			camera.WorldRotation = view.Rotation = Rotation.FromYaw( 90 );
+			camera.WorldPosition = view.Position = Vector3.Up * 64;
+			Input.Clear( "Forward" );
+		}
+	}
+
 	/// <summary>
 	/// Action and physical key taps, aim, and mouse deltas reach the host through client ticks.
 	/// </summary>
@@ -350,10 +360,11 @@ public class NetworkTest
 
 		Input.InputSettings = inputSettings;
 		Input.SetAction( "Jump", true );
+		Input.SetAction( "Forward", true );
 		Input.OnButton( NativeEngine.ButtonCode.KEY_K, "k", true );
 		Input.OnButton( NativeEngine.ButtonCode.KEY_K, "k", false );
 		var camera = Game.ActiveScene.CreateObject().Components.Create<CameraComponent>();
-		camera.WorldRotation = Rotation.FromYaw( 90 );
+		camera.GameObject.Components.Create<ClientTickCamera>();
 		var movement = new Vector2( 2, 3 );
 		var wheel = new Vector2( 0.75f, -0.75f );
 		Input.AddMouseMovement( new Vector2( 3, -2 ) );
@@ -361,8 +372,13 @@ public class NetworkTest
 		Input.AddMouseMovement( new Vector2( -1, 5 ) );
 		Input.AddMouseWheel( new Vector2( 0.5f, 0.25f ) );
 
-		// Send a client tick - this will build a user command as well
-		Game.ActiveScene.SendClientTick( SceneNetworkSystem.Instance );
+		// Camera setup moves the camera and consumes Forward before the command is sampled.
+		Game.ActiveScene._nextNetworkUpdate = double.NegativeInfinity;
+		Game.ActiveScene.GameTick();
+
+		Game.ActiveScene._nextNetworkUpdate = double.PositiveInfinity;
+		Game.ActiveScene.GameTick();
+		Assert.AreEqual( 1, clientAndHost.Host.Messages.Count( x => x.Type == InternalMessageType.ClientTick ) );
 
 		// Become the host
 		clientAndHost.BecomeHost();
@@ -380,18 +396,24 @@ public class NetworkTest
 		Assert.AreEqual( true, clientAndHost.Client.Down( "Jump" ) );
 		Assert.IsTrue( clientAndHost.Client.KeyPressed( "k" ) );
 		Assert.IsTrue( clientAndHost.Client.KeyDown( "k" ) );
-		Assert.AreEqual( camera.WorldRotation.Angles(), clientAndHost.Client.AimAngles );
+		Assert.IsFalse( clientAndHost.Client.Down( "Forward" ) );
+		Assert.AreEqual( Rotation.FromYaw( 90 ).Angles(), clientAndHost.Client.AimAngles );
+		Assert.AreEqual( Vector3.Up * 64, clientAndHost.Client.VisibilityOrigins[0] );
 		Assert.AreEqual( movement, clientAndHost.Client.MouseDelta );
 		Assert.AreEqual( wheel, clientAndHost.Client.MouseWheel );
 
 		// Become the client
 		clientAndHost.BecomeClient();
 
+		// The local connection reads live aim, not its last sent command
+		camera.WorldRotation = Rotation.FromYaw( 45 );
+		Assert.AreEqual( Rotation.FromYaw( 45 ).Angles(), Connection.Local.AimAngles );
+
 		Input.ClearActions();
 		camera.Enabled = false;
 		Input.AddMouseMovement( -movement );
 		Input.AddMouseWheel( -wheel );
-		Assert.AreEqual( camera.WorldRotation.Angles(), Connection.Local.AimAngles );
+		Assert.IsNull( Connection.Local.AimAngles );
 
 		// Send a client tick - this will build a user command as well
 		Game.ActiveScene.SendClientTick( SceneNetworkSystem.Instance );
@@ -1202,7 +1224,15 @@ public class NetworkTest
 		var previousTasks = LoadingScreen.Tasks.ToList();
 		using var restoreTasks = new Sandbox.Utility.DisposeAction( () => LoadingScreen.UpdateLoadingTasks( previousTasks ) );
 
-		var msg = new LoadSceneSnapshotMsg { Snapshot = SnapshotMsg.Create() };
+		var loadId = Guid.NewGuid();
+		var sceneId = Game.ActiveScene.Id;
+		peers.Client.Messages.Clear();
+		LoadingScreen.SkipIntro();
+		peers.Client.SendMessage( new LoadSceneBeginMsg { Id = loadId, SceneId = sceneId } );
+		peers.ProcessMessages();
+		Assert.IsNull( Game.ActiveScene, "The matching scene-load begin must be processed before its snapshot" );
+
+		var msg = new LoadSceneSnapshotMsg { Id = loadId, SceneId = sceneId, Snapshot = SnapshotMsg.Create() };
 		var handling = SceneNetworkSystem.Instance.OnLoadSceneSnapshotMsg( msg, peers.Host, default );
 
 		// Keep WaitForLoading inside WhenAny until we cancel the scene's task source.
@@ -1264,7 +1294,7 @@ public class NetworkTest
 		clientAndHost.BecomeClient();
 		await SceneNetworkSystem.Instance.SetSnapshotAsync( snapshot );
 
-		var clientMesh = Game.ActiveScene.GetAllComponents<MeshComponent>().FirstOrDefault();
+		var clientMesh = Game.ActiveScene.Get<MeshComponent>();
 		Assert.IsNotNull( clientMesh, "MeshComponent missing on client" );
 		Assert.IsNotNull( clientMesh.Mesh, "Mesh data missing on client" );
 		Assert.AreEqual( expectedFaces, clientMesh.Mesh.FaceHandles.Count(), "Mesh geometry did not survive the snapshot" );

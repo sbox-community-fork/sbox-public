@@ -1,4 +1,4 @@
-﻿using Sandbox.Resources;
+using Sandbox.Resources;
 using System;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -53,17 +53,37 @@ unsafe class ResourceCompileContextImp : ResourceCompileContext, IDisposable
 
 	public override void AddRuntimeReference( string path )
 	{
-		_context.RegisterReference( path );
+		_context.RegisterReference( GetRuntimeReferencePath( path ) );
 	}
+
+	internal static string GetRuntimeReferencePath( string path ) => Resource.FixPath( path );
 
 	/// <summary>
 	/// Add a reference that is needed to compile this resource, but isn't actually needed once compiled.
 	/// </summary>
 	public override void AddCompileReference( string path, bool optional = false )
 	{
+		var sourcePath = AssetSystem.FindByPath( path )?.AbsoluteSourcePath;
+
 		// INPUT_FILE_DEPENDENCY_OPTIONAL - a missing optional file doesn't fail the
 		// compile, but still recompiles us if it appears or changes later
-		_context.RegisterInputFileDependency( path, optional ? 1 : 0 );
+		foreach ( var filename in ResolveCompileReferencePaths( path, sourcePath, optional ) )
+		{
+			_context.RegisterInputFileDependency( filename, optional ? 1 : 0 );
+		}
+	}
+
+	internal static string[] ResolveCompileReferencePaths( string path, string absoluteSourcePath, bool optional )
+	{
+		var isAbsolute = System.IO.Path.IsPathRooted( path );
+		var filename = !isAbsolute && !string.IsNullOrWhiteSpace( absoluteSourcePath ) ? absoluteSourcePath : path;
+		filename = Sandbox.CaseInsensitivePhysicalFileSystem.ResolveNativeCasing( filename );
+
+		// Keep watching the requested optional spelling when a legacy file resolves differently.
+		if ( optional && isAbsolute && !string.Equals( path, filename, StringComparison.Ordinal ) )
+			return new[] { path, filename };
+
+		return new[] { filename };
 	}
 
 	/// <summary>
@@ -74,8 +94,52 @@ unsafe class ResourceCompileContextImp : ResourceCompileContext, IDisposable
 	{
 		if ( !string.IsNullOrWhiteSpace( path ) )
 		{
-			_context.RegisterAdditionalRelatedFile_Game( path );
+			_context.RegisterAdditionalRelatedFile_Game( GetGameFileReferencePath( path ) );
 		}
+	}
+
+	internal static string GetGameFileReferencePath( string path )
+	{
+		// The native API may also accept physical filenames; only canonicalize logical paths.
+		if ( string.IsNullOrEmpty( path ) || System.IO.Path.IsPathRooted( path ) || path[0] == '\\' || (path.Length > 1 && path[1] == ':') )
+			return path;
+
+		return Sandbox.FileReference.FromPath( path ).Path;
+	}
+
+	/// <summary>
+	/// Declare this source's "_d" blob sidecar: a compile input that native also has to count as a related
+	/// file of the asset, or nothing owns the file.
+	/// </summary>
+	/// <remarks>
+	/// Native names only "%s_c" and "%s.meta", so it can't associate a "_d" with its asset - and a file in a
+	/// mod that nothing owns is pruned from it as stale. Registering the sidecar as a related file keeps it,
+	/// keyed by the lowercase identity it is written with, which is the path native resolves the asset by.
+	/// </remarks>
+	internal void AddBlobSidecar()
+	{
+		var absolute = AbsolutePath;
+
+		// Still a compile input: watch it, and recompile once it appears. Optional because most
+		// resources never have one, and the spellings resolve to whatever the disk actually has.
+		if ( !string.IsNullOrEmpty( absolute ) )
+			AddCompileReference( absolute + "_d", optional: true );
+
+		// Only a sidecar that exists needs an owner. Most resources have none, and declaring a missing
+		// one would list a game file that is never there.
+		var sidecar = GetBlobSidecarPath( RelativePath );
+		if ( sidecar is null || !Asset.RelatedFileExists( absolute, "_d" ) ) return;
+
+		_context.RegisterAdditionalRelatedFile_Game( GetGameFileReferencePath( sidecar ) );
+	}
+
+	/// <summary>
+	/// The game-relative path of a source's "_d" blob sidecar. Engine-owned sidecars live beside the
+	/// lowercase identity, never beside the source's disk spelling.
+	/// </summary>
+	internal static string GetBlobSidecarPath( string relativeSourcePath )
+	{
+		return string.IsNullOrEmpty( relativeSourcePath ) ? null : relativeSourcePath.LowercaseFileName() + "_d";
 	}
 
 	public override void AddCompiledReference( string path )
@@ -96,7 +160,9 @@ unsafe class ResourceCompileContextImp : ResourceCompileContext, IDisposable
 		_context.MarkErrorDuringCompile( error );
 	}
 
-
+	/// <summary>
+	/// Create a child resource
+	/// </summary>
 	public override Child CreateChild( string path )
 	{
 		var childContext = _context.CreateChildContext( path );
@@ -114,11 +180,13 @@ unsafe class ResourceCompileContextImp : ResourceCompileContext, IDisposable
 		if ( overrideData != null )
 			return overrideData;
 
+		// Raw System.IO needs the disk's real casing, not the lowercase identity.
+		var filename = Sandbox.CaseInsensitivePhysicalFileSystem.ResolveNativeCasing( AbsolutePath );
+
 		for ( int i = 0; i < 10; i++ )
 		{
 			try
 			{
-				var filename = AbsolutePath;
 				return System.IO.File.ReadAllBytes( filename );
 			}
 			catch ( System.IO.DirectoryNotFoundException )
@@ -177,6 +245,13 @@ unsafe class ResourceCompileContextImp : ResourceCompileContext, IDisposable
 		return node.ToJsonString( serializeOptions );
 	}
 
+	internal static Sandbox.FileReference NormalizeFileReference( JsonObject node )
+	{
+		var reference = JsonSerializer.Deserialize<Sandbox.FileReference>( node );
+		node["path"] = reference.Path;
+		return reference;
+	}
+
 	private void RecurseJsonNodes( JsonNode element )
 	{
 		if ( element is null )
@@ -198,7 +273,7 @@ unsafe class ResourceCompileContextImp : ResourceCompileContext, IDisposable
 			//
 			if ( jsonobj["$reference_type"]?.GetValue<string>() == Sandbox.FileReference.ReferenceTypeName )
 			{
-				var reference = JsonSerializer.Deserialize<Sandbox.FileReference>( jsonobj );
+				var reference = NormalizeFileReference( jsonobj );
 				if ( !string.IsNullOrWhiteSpace( reference.Path ) )
 				{
 					AddGameFileReference( reference.Path );

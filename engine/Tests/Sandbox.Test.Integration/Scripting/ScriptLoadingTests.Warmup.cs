@@ -1,3 +1,5 @@
+using System;
+
 namespace ScriptingTests;
 
 public partial class ScriptLoadingTests

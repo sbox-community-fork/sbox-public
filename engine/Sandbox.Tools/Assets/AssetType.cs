@@ -1,11 +1,15 @@
 ﻿using System;
 using System.Diagnostics;
+using System.Linq;
 using System.Reflection;
 
 namespace Editor;
 
 public class AssetType
 {
+	static readonly ProfileScope UpdateCustomTypesScope = new( "AssetType.UpdateCustomTypes" );
+	static readonly ProfileScope ImportCustomTypeFilesScope = new( "AssetType.ImportCustomTypeFiles" );
+
 	internal static Dictionary<int, AssetType> AssetTypeCache = new Dictionary<int, AssetType>();
 
 	TypeDescription _typeDescription;
@@ -310,10 +314,15 @@ public class AssetType
 		if ( extension.StartsWith( '.' ) )
 			extension = extension.Trim( '.' );
 
-		if ( extension.EndsWith( "_c" ) )
+		if ( extension.EndsWith( "_c", StringComparison.OrdinalIgnoreCase ) )
 			extension = extension.Substring( 0, extension.Length - 2 );
 
-		return string.Equals( extension, FileExtension, StringComparison.InvariantCultureIgnoreCase );
+		if ( string.Equals( extension, FileExtension, StringComparison.OrdinalIgnoreCase ) )
+			return true;
+
+		// Match additional extensions too (e.g. png/tga for the jpg-primary Image type).
+		// Without this, files using a non-primary extension never resolve to a type.
+		return AllFileExtensions.Any( x => string.Equals( extension, x, StringComparison.OrdinalIgnoreCase ) );
 	}
 
 	internal bool CouldBeIdentifiedAs( string name, bool fuzzy = false )
@@ -361,6 +370,8 @@ public class AssetType
 	/// </summary>
 	internal static bool UpdateCustomTypes()
 	{
+		using var timing = UpdateCustomTypesScope.Start();
+
 		bool bChanged = false;
 		foreach ( var t in EditorTypeLibrary.GetTypesWithAttribute<AssetTypeAttribute>() )
 		{
@@ -399,6 +410,8 @@ public class AssetType
 
 	internal static void ImportCustomTypeFiles()
 	{
+		using var timing = ImportCustomTypeFilesScope.Start();
+
 		var sw = Stopwatch.StartNew();
 
 		// Looked up once per extension: FromExtension searches every type for one that isn't an asset
@@ -443,7 +456,7 @@ public class AssetType
 		return null;
 	}
 
-	static Dictionary<string, AssetType> _extensionCache = new();
+	static Dictionary<string, AssetType> _extensionCache = new( System.StringComparer.OrdinalIgnoreCase );
 
 	public static AssetType FromExtension( string extension )
 	{
@@ -467,7 +480,7 @@ public class AssetType
 	internal static AssetType ResolveFromPath( string path )
 	{
 		var extension = System.IO.Path.GetExtension( path ).Trim( '.' );
-		if ( extension.EndsWith( "_c" ) ) extension = extension.Substring( 0, extension.Length - 2 );
+		if ( extension.EndsWith( "_c", StringComparison.OrdinalIgnoreCase ) ) extension = extension.Substring( 0, extension.Length - 2 );
 
 		return FromExtension( extension );
 	}

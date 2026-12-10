@@ -1,5 +1,7 @@
 using System;
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
@@ -16,6 +18,12 @@ public static class LauncherEnvironment
 	/// The folder containing Sandbox.Engine.dll
 	/// </summary>
 	public static string ManagedDllPath { get; set; }
+
+	/// <summary>
+	/// ReadyToRun images of some of <see cref="ManagedDllPath"/>'s assemblies, compiled for this platform. Loaded in
+	/// place of the IL when they match it. bin/managed ships to every platform, so they can't replace the IL there.
+	/// </summary>
+	public static string ReadyToRunDllPath { get; set; }
 
 	public static string PlatformName
 	{
@@ -76,7 +84,14 @@ public static class LauncherEnvironment
 
 		// this exe is in the game folder
 		ManagedDllPath = $"{GamePath}/bin/managed/";
+		ReadyToRunDllPath = $"{GamePath}/bin/{PlatformName}/managed/";
 		var nativeDllPath = $"{GamePath}/bin/{PlatformName}/";
+
+		// On Linux, put this process in the environment the engine needs - the HarfBuzz copy the editor's
+		// Qt would otherwise fight with, and X11 for Qt and SDL. It re-executes itself once when it isn't
+		// there yet, so everything the engine starts inherits it; ampersand's apps/_common.sh did this
+		// from outside, and this is what replaces it. Nothing to do on other platforms.
+		LaunchEnvironment.ApplyToSelf( nativeDllPath );
 
 		// make the game dir our current dir
 		Environment.CurrentDirectory = GamePath;
@@ -133,26 +148,41 @@ public static class LauncherEnvironment
 
 	private static Assembly CurrentDomain_AssemblyResolve( object sender, ResolveEventArgs args )
 	{
-		var trim = args.Name.Split( ',' )[0];
-
-		var name = $"{ManagedDllPath}/{trim}.dll";
-
 		// dlls with resources inside appear as a different name
-		name = name.Replace( ".resources.dll", ".dll" );
+		var file = $"{args.Name.Split( ',' )[0]}.dll".Replace( ".resources.dll", ".dll" );
 
-		// Assembly names can come from untrusted code archives, never load from outside the managed folder
-		if ( string.IsNullOrEmpty( ManagedDllPath ) )
+		var il = InFolder( ManagedDllPath, file );
+		if ( il is null || !System.IO.File.Exists( il ) )
 			return null;
 
-		name = System.IO.Path.GetFullPath( name );
-		if ( !name.StartsWith( System.IO.Path.TrimEndingDirectorySeparator( System.IO.Path.GetFullPath( ManagedDllPath ) ) + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase ) )
+		var image = InFolder( ReadyToRunDllPath, file );
+		if ( image is not null && System.IO.File.Exists( image ) && ModuleVersionId( image ) == ModuleVersionId( il ) )
+			return Assembly.LoadFrom( image );
+
+		return Assembly.LoadFrom( il );
+	}
+
+	/// <summary>
+	/// The full path of <paramref name="file"/> in <paramref name="folder"/>, or null if that's outside it.
+	/// Assembly names can come from untrusted code archives, never load from outside our folders.
+	/// </summary>
+	private static string InFolder( string folder, string file )
+	{
+		if ( string.IsNullOrEmpty( folder ) )
 			return null;
 
-		if ( System.IO.File.Exists( name ) )
-		{
-			return Assembly.LoadFrom( name );
-		}
+		var path = System.IO.Path.GetFullPath( $"{folder}/{file}" );
+		var root = System.IO.Path.TrimEndingDirectorySeparator( System.IO.Path.GetFullPath( folder ) ) + System.IO.Path.DirectorySeparatorChar;
+		return path.StartsWith( root, StringComparison.OrdinalIgnoreCase ) ? path : null;
+	}
 
-		return null;
+	/// <summary>
+	/// A ReadyToRun image keeps its IL's module version id, so a different one is an image of an older build.
+	/// </summary>
+	private static Guid ModuleVersionId( string path )
+	{
+		using var pe = new PEReader( System.IO.File.OpenRead( path ) );
+		var metadata = pe.GetMetadataReader();
+		return metadata.GetGuid( metadata.GetModuleDefinition().Mvid );
 	}
 }

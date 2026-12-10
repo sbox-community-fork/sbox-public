@@ -215,11 +215,7 @@ public class BaseFileSystem
 		if ( path.Contains( ":" ) )
 			return path;
 
-		if ( system is Zio.FileSystems.SubFileSystem sfs )
-		{
-			return sfs.ConvertPathToInternal( FixPath( path ) );
-		}
-
+		// AggregateFileSystem derives from ReadOnlyFileSystem, so it has to be checked first
 		if ( system is Zio.FileSystems.AggregateFileSystem afs )
 		{
 			// This probably isn't optimal
@@ -227,6 +223,11 @@ public class BaseFileSystem
 			if ( entry == null ) return null;
 
 			return entry?.FileSystem.ConvertPathToInternal( entry.Path );
+		}
+
+		if ( system is Zio.FileSystems.SubFileSystem or Zio.FileSystems.ReadOnlyFileSystem )
+		{
+			return system.ConvertPathToInternal( FixPath( path ) );
 		}
 
 		return null;
@@ -280,15 +281,39 @@ public class BaseFileSystem
 	}
 
 	/// <summary>
-	/// Write the contents to the path. The file will be over-written if the file exists
+	/// Writes the contents to the path, overwriting an existing file. Briefly retries opening a locked file.
 	/// </summary>
 	public void WriteAllText( string path, string contents )
 	{
-		using ( var stream = OpenWrite( path ) )
-		using ( var writer = new System.IO.StreamWriter( stream ) )
+		using var stream = OpenTextFileForWriting( path );
+		using var writer = new StreamWriter( stream );
+		writer.Write( contents );
+	}
+
+	private Stream OpenTextFileForWriting( string path )
+	{
+		const int maxRetries = 2;
+		for ( int attempt = 0; ; attempt++ )
 		{
-			writer.Write( contents );
+			try
+			{
+				return OpenWrite( path );
+			}
+			catch ( IOException ex ) when ( attempt < maxRetries && IsFileLockError( ex ) )
+			{
+				System.Threading.Thread.Sleep( 5 );
+			}
 		}
+	}
+
+	private static bool IsFileLockError( IOException ex )
+	{
+		// Windows reports HRESULTs for ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+		if ( OperatingSystem.IsWindows() )
+			return (uint)ex.HResult is 0x80070020 or 0x80070021;
+
+		// FileStream reports the native EWOULDBLOCK errno on Unix.
+		return (OperatingSystem.IsLinux() && ex.HResult == 11) || (OperatingSystem.IsMacOS() && ex.HResult == 35);
 	}
 
 	/// <summary>Publish a complete file with a same-directory rename, preserving the previous file on write failure.</summary>
@@ -364,7 +389,12 @@ public class BaseFileSystem
 	/// <summary>
 	/// Read the contents of path and return it as a string
 	/// </summary>
-	public Span<byte> ReadAllBytes( string path )
+	public Span<byte> ReadAllBytes( string path ) => ReadAllBytesArray( path );
+
+	/// <summary>
+	/// Read the contents of path and return it as a byte array
+	/// </summary>
+	internal byte[] ReadAllBytesArray( string path )
 	{
 		using ( var f = OpenRead( path ) )
 		{
@@ -590,7 +620,7 @@ public class BaseFileSystem
 		if ( !WatchEnabled )
 			return;
 
-		path = path.ToLower();
+		path = path.ToLowerInvariant();
 
 		// Ignore common visual studio spam
 		if ( path.EndsWith( ".tmp" ) || path.EndsWith( "~" ) )
@@ -844,8 +874,5 @@ public class BaseFileSystem
 	/// <summary>
 	/// Lowercase the filename and replace \ with /
 	/// </summary>
-	internal static string NormalizeFilename( string filepath )
-	{
-		return filepath.ToLower().Replace( "\\", "/" ); // we can probably do more here
-	}
+	internal static string NormalizeFilename( string filepath ) => filepath.NormalizeFilename( false );
 }

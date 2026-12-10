@@ -38,7 +38,12 @@ namespace Editor
 		/// </summary>
 		byte[] Read()
 		{
-			var info = new System.IO.FileInfo( FilePath );
+			// Meta paths are built from asset names, which keep the case they were authored with,
+			// so the file on disk may only match them where the filesystem is case insensitive.
+			// Ask the physical filesystem which spelling actually exists before touching it.
+			var readPath = System.IO.File.Exists( FilePath ) ? FilePath : Sandbox.CaseInsensitivePhysicalFileSystem.ResolveNativeCasing( System.IO.Path.GetFullPath( FilePath ) );
+
+			var info = new System.IO.FileInfo( readPath );
 			var exists = info.Exists;
 			var writeTime = exists ? info.LastWriteTimeUtc : default;
 			var length = exists ? info.Length : 0;
@@ -55,8 +60,9 @@ namespace Editor
 
 			try
 			{
-				// Through text, which drops a byte order mark and reads other encodings
-				var json = System.Text.Encoding.UTF8.GetBytes( System.IO.File.ReadAllText( FilePath ) );
+				// Through text, which drops a byte order mark and reads other encodings. Read through
+				// readPath, which is FilePath unless the disk spells it differently.
+				var json = System.Text.Encoding.UTF8.GetBytes( System.IO.File.ReadAllText( readPath ) );
 
 				// Parsed once here so bad json warns once until the file changes
 				using ( JsonDocument.Parse( json, DocumentOptions ) ) { }

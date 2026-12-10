@@ -149,7 +149,9 @@ internal static partial class SceneCompiler
 		SceneEditorSession editor, SourceRevision sourceRevision, SceneCompilerSettings settings, SceneCompileSession session )
 	{
 		const string outputFolder = "/compiled";
-		var resourceFolder = $"{Path.ChangeExtension( sourceAsset.Path, null )}_scene_data{outputFolder}";
+		// Fragment folders use the lowercase identity for the file name, in the directory the disk
+		// really has: a lowercased sibling of it would shadow the source's own folder.
+		var resourceFolder = $"{Path.ChangeExtension( sourceAsset.GetDiskRelativePath().LowercaseFileName(), null )}_scene_data{outputFolder}";
 		var discovered = DiscoverSources( compiled ).ToArray();
 		var meshes = Gather<MeshComponent>( discovered ).ToArray();
 		var props = Gather<ModelRenderer>( discovered ).ToArray();
@@ -303,7 +305,7 @@ internal static partial class SceneCompiler
 				collider.Static = true;
 			}
 
-			if ( compiled.Components.GetAll<MeshComponent>( FindMode.EverythingInSelfAndDescendants ).FirstOrDefault() is { } remainingMesh )
+			if ( compiled.Components.Get<MeshComponent>( FindMode.EverythingInSelfAndDescendants ) is { } remainingMesh )
 				throw new InvalidOperationException( $"Cannot compile the scene: mesh '{remainingMesh.GameObject.Name}' was not converted. Compiled scenes cannot contain MeshComponents." );
 
 			file = new SceneFile();

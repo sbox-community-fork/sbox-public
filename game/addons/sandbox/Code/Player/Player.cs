@@ -49,7 +49,6 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 	void IKillSource.OnKill( GameObject victim )
 	{
 		PlayerData.Kills++;
-		PlayerData.AddStat( victim?.GetComponent<Player>().IsValid() ?? false ? "kills" : "kills.npc" );
 	}
 
 	/// <summary>
@@ -78,6 +77,8 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 	/// </summary>
 	public bool WantsHideHud => HiddenHud != HudElement.None;
 
+	bool IsSeatBlocked => Controller.Hovered.IsValid() && Controller.Hovered.GetComponent<ISitTarget>() is not null && IsHeld( GameObject );
+
 	/// <summary>
 	/// What pressing use would do to the thing the player is looking at, or null if there's nothing to show.
 	/// The HUD shows it below the crosshair
@@ -86,7 +87,7 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 	{
 		get
 		{
-			if ( !Controller.IsValid() || Controller.Tooltips.Count == 0 ) return null;
+			if ( !Controller.IsValid() || Controller.Tooltips.Count == 0 || IsSeatBlocked ) return null;
 
 			var hint = Controller.Tooltips[0];
 			if ( string.IsNullOrWhiteSpace( hint.Title ) && string.IsNullOrWhiteSpace( hint.Icon ) ) return null;
@@ -196,6 +197,9 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 			}
 		}
 
+		if ( IsProxy && GetComponent<NoclipMoveMode>( true ) is { } noclip )
+			noclip.Enabled = IsNoclipping;
+
 		if ( IsLocalPlayer )
 		{
 			UpdateSeatedWeapons();
@@ -207,21 +211,15 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 	}
 
 	/// <summary>
-	/// Try to inherit transforms from the player onto its new ragdoll
+	/// Copies custom bone scales from the player model to its ragdoll.
 	/// </summary>
-	/// <param name="ragdoll"></param>
-	private void CopyBoneScalesToRagdoll( GameObject ragdoll )
+	private static void CopyBoneScalesToRagdoll( SkinnedModelRenderer playerRenderer, SkinnedModelRenderer ragdollRenderer )
 	{
-		// we are only interested in the bones of the player, not anything that may be attached to it.
-		var playerRenderer = Body.GetComponent<SkinnedModelRenderer>();
-		var bones = playerRenderer.Model.Bones;
-
-		var ragdollRenderer = ragdoll.GetComponent<SkinnedModelRenderer>();
 		ragdollRenderer.CreateBoneObjects = true;
 
-		var ragdollObjects = ragdoll.GetAllObjects( true ).ToLookup( x => x.Name );
+		var ragdollObjects = ragdollRenderer.GameObject.GetAllObjects( true ).ToLookup( x => x.Name );
 
-		foreach ( var bone in bones.AllBones )
+		foreach ( var bone in playerRenderer.Model.Bones.AllBones )
 		{
 			var boneName = bone.Name;
 
@@ -251,8 +249,12 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 	[Rpc.Broadcast( NetFlags.HostOnly | NetFlags.Reliable )]
 	void CreateRagdoll( RagdollPush.Motion motion )
 	{
+		if ( Application.IsDedicatedServer )
+			return;
+
 		// Each peer builds the player corpse locally using the motion selected by the host.
-		if ( !Controller.Renderer.IsValid() || Controller.Renderer.Model is null )
+		var playerRenderer = Controller?.Renderer;
+		if ( !playerRenderer.IsValid() || !playerRenderer.Model.IsValid() )
 			return;
 
 		var batch = Scene.BatchGroup();
@@ -262,11 +264,11 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 		go.WorldTransform = WorldTransform;
 
 		var mainBody = go.Components.Create<SkinnedModelRenderer>();
-		mainBody.CopyFrom( Controller.Renderer );
+		mainBody.CopyFrom( playerRenderer );
 		mainBody.UseAnimGraph = false;
 
 		// copy the clothes
-		foreach ( var clothing in Controller.Renderer.GameObject.Children.Where( x => x.Tags.Has( "clothing" ) ).SelectMany( x => x.Components.GetAll<SkinnedModelRenderer>() ) )
+		foreach ( var clothing in playerRenderer.GameObject.Children.Where( x => x.Tags.Has( "clothing" ) ).SelectMany( x => x.Components.GetAll<SkinnedModelRenderer>() ) )
 		{
 			if ( !clothing.IsValid() ) continue;
 
@@ -283,13 +285,13 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 		physics.Renderer = mainBody;
 		batch.Dispose();
 
-		physics.CopyBonesFrom( Controller.Renderer, true );
+		physics.CopyBonesFrom( playerRenderer, true );
 
 		var corpse = go.AddComponent<DeathCameraTarget>();
 		corpse.Connection = Network.Owner;
 		corpse.Created = DateTime.Now;
 
-		CopyBoneScalesToRagdoll( go );
+		CopyBoneScalesToRagdoll( playerRenderer, mainBody );
 
 		motion.ApplyTo( physics );
 	}
@@ -365,7 +367,7 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 		// Let everyone know about the death
 		//
 
-		NotifyDeath( new PlayerDiedParams() { Instigator = attacker } );
+		NotifyDeath( new PlayerDiedParams() { Instigator = attacker, Weapon = d.Weapon, Tags = d.Tags } );
 
 		// Forced holster: death isn't a voluntary switch, so addons can't veto it
 		var inventory = GetComponent<PlayerInventory>();
@@ -375,7 +377,7 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 		}
 
 		if ( createRagdoll )
-			CreateRagdoll( RagdollPush.FromDamage( d, GameObject, 1024, 2048 ) );
+			CreateRagdoll( RagdollPush.FromDamage( d, GameObject ) );
 
 		//
 		// Ghost and say goodbye to the player
@@ -422,6 +424,9 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 			return;
 
 		var seated = _cachedSeat is not null;
+
+		if ( !seated && Input.Pressed( "use" ) && IsSeatBlocked )
+			Input.Clear( "use" );
 
 		if ( seated )
 			PressSeatedGamepad();
@@ -477,7 +482,7 @@ public sealed partial class Player : Component, Component.IDamageable, PlayerCon
 	/// </summary>
 	private void PressAnalog( string action, float value, float deadzone )
 	{
-		var amount = ((value - deadzone) / (1.0f - deadzone)).Clamp( 0.0f, 1.0f );
+		var amount = value.LerpInverse( deadzone, 1.0f );
 		if ( Input.Down( action ) )
 			amount = 1.0f;
 		else if ( amount > 0.0f )

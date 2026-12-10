@@ -13,6 +13,8 @@ namespace Sandbox;
 
 internal partial class GameInstanceDll : Engine.IGameInstanceDll
 {
+	static readonly ProfileScope ResetEnvironmentScope = new( "GameInstanceDll.ResetEnvironment" );
+
 	public static GameInstanceDll Current { get; private set; }
 
 	public static GameInstance gameInstance;
@@ -36,8 +38,13 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 	private CancellationTokenSource _loadGameCts;
 	private Task<bool> _loadGameTask;
 
+	/// <summary>
+	/// Set up the game context, file mounts and package loader.
+	/// </summary>
 	public void Bootstrap()
 	{
+		using var timing = ProfileScope.Open( "GameInstanceDll.Bootstrap" );
+
 		Current = this;
 		Sandbox.WorkshopItems.Current = WorkshopItems;
 
@@ -90,8 +97,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 	public async Task Initialize()
 	{
-		using ( ProfileScope.Open( "game_instance.reset_environment" ) )
-			ResetEnvironment();
+		ResetEnvironment();
 
 		Networking.StartThread();
 
@@ -143,6 +149,8 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 	/// </summary>
 	public void ResetEnvironment()
 	{
+		using var timing = ResetEnvironmentScope.Start();
+
 		var hadPreviousEnvironment = gameLoadStarted || gameInstance is not null || DidMountNetworkedFiles
 			|| AssemblyEnroller?.GetLoadedAssemblies().Length > 0;
 		gameLoadStarted = false;
@@ -768,20 +776,6 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 		if ( !Application.IsDedicatedServer && !Application.IsStandalone )
 		{
-			// Get the stats ready
-			var s = Sandbox.Services.Stats.GetGlobalStats( ident );
-			if ( !s.IsRefreshing )
-			{
-				_ = s.Refresh();
-			}
-
-			// get the local stats too
-			var playerStats = Sandbox.Services.Stats.GetLocalPlayerStats( ident );
-			if ( !playerStats.IsRefreshing )
-			{
-				_ = playerStats.Refresh();
-			}
-
 			await Task.Yield();
 			LoadingScreen.Title ??= "Loading..";
 
@@ -795,6 +789,20 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 					LoadingScreen.Media = package.LoadingScreen.MediaUrl;
 					LoadingScreen.Package = package;
 				}
+			}
+
+			// Get the stats ready. They find the game by its Workshop ID, so this needs the fetched package.
+			var s = Sandbox.Services.Stats.GetGlobalStats( ident );
+			if ( !s.IsRefreshing )
+			{
+				_ = s.Refresh();
+			}
+
+			// get the local stats too
+			var playerStats = Sandbox.Services.Stats.GetLocalPlayerStats( ident );
+			if ( !playerStats.IsRefreshing )
+			{
+				_ = playerStats.Refresh();
 			}
 		}
 
@@ -825,6 +833,8 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			{
 				await Task.Yield();
 			}
+
+			await Mounting.Directory.IndexMounts( ( done, total ) => LoadingScreen.Title = $"Indexing Mounts ({done}/{total})", ct );
 
 			if ( !await newInstance.LoadAsync( AssemblyEnroller, ct ) )
 			{
@@ -881,14 +891,11 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			{
 				Api.Activity.LoadStage( "scene" );
 
-				// The scene loads synchronously, so the title shown until it returns is whatever the last frame drew
-				LoadingScreen.Title = "Loading Scene";
-				await Task.Yield();
-				ct.ThrowIfCancellationRequested();
+				if ( !Application.IsEditor ) Game.IsPlaying = true;
 
-				if ( !gameInstance.OpenStartupScene() )
+				if ( !await gameInstance.LoadSceneAsync( ct ) )
 				{
-					throw new Exception( "Failed to load startup scene" );
+					throw new Exception( Game.ActiveScene?.LoadingFailure ?? "Failed to load startup scene" );
 				}
 			}
 
@@ -964,7 +971,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 		Game.IsPlaying = true;
 
-		if ( !gameInstance.OpenStartupScene() )
+		if ( !gameInstance.LoadScene() )
 		{
 			Log.Warning( "There was a problem opening the StartupScene" );
 			Game.ActiveScene?.Destroy();
@@ -1031,6 +1038,23 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 		return Game.ActiveScene.GetListenerMetrics();
 	}
 
+	[ConCmd( "map", ConVarFlags.Protected | ConVarFlags.Admin, Help = "Load a map or scene, by path or Workshop ID" )]
+	public static async Task LoadMap( string target )
+	{
+		if ( !Game.IsPlaying || IGameInstance.Current is null )
+		{
+			Log.Info( "Cannot change map while the game is not playing!" );
+			return;
+		}
+
+		var options = new SceneLoadOptions();
+		var valid = ulong.TryParse( target, out var id ) ? options.SetScene( id ) : options.SetScene( target );
+		if ( !valid ) return;
+
+		using var scope = GlobalContext.GameScope();
+		await Game.ChangeSceneAsync( options );
+	}
+
 	[ConCmd( "game", ConVarFlags.Protected, Help = "Play a game" )]
 	public static async Task StartGame( string gameIdent, string mapIdent = null )
 	{
@@ -1054,6 +1078,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 				return;
 			}
 
+			project.IsServerProject = Application.IsDedicatedServer;
 			gameIdent = project.Package.FullIdent;
 		}
 

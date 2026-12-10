@@ -96,7 +96,11 @@ public class MountedChildLoaderTest
 		var child = Source.GetByPath( $"{ParentPath}/walk.ANIM" );
 
 		Assert.IsNotNull( child );
-		Assert.AreEqual( $"{ParentPath}/walk.ANIM", child.Path, "No second extension is forced onto a child" );
+
+		// The child keeps the spelling it was asked for, but the path the engine keys it by is the
+		// lowercase identity. No second extension is forced onto it either way.
+		Assert.AreEqual( $"{ParentPath}/walk.anim", child.Path );
+		Assert.AreEqual( "models/parent.vmdl/walk.ANIM", child.RelativePath );
 		Assert.AreSame( child, Source.GetByPath( $"{ParentPath}/walk.anim" ) );
 		Assert.AreEqual( 1, parent.ResolveCount );
 	}

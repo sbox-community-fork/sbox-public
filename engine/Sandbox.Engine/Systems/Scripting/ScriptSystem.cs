@@ -83,10 +83,21 @@ public sealed partial class ScriptSystem
 		_runtime = new( new()
 		{
 			Resolver = _resolver,
+			RequireListedEnumFields = ScriptFrameworkApi.RequiresListedEnumFields,
 			DefaultNamespaces = ["Sandbox"],
 			CacheCapacity = CacheCapacity,
 			GlobalStaticTypes = [typeof( Internal.GlobalGameNamespace )],
-			ExtensionTypes = [typeof( SandboxSystemExtensions ), typeof( Enumerable ), typeof( MathX ), typeof( SandboxGameExtensions )]
+			ExtensionTypes =
+			[
+				typeof( SandboxSystemExtensions ),
+				typeof( Enumerable ),
+				typeof( MathX ),
+				typeof( SandboxGameExtensions ),
+				typeof( System.Collections.Generic.CollectionExtensions ),
+				typeof( MemoryExtensions ),
+				typeof( System.Net.Http.Json.HttpContentJsonExtensions ),
+				typeof( System.Text.Json.JsonSerializer ),
+			]
 		} );
 		Globals = new( this );
 		_runtime.SetStore( "global", Globals.Instance );
@@ -99,9 +110,10 @@ public sealed partial class ScriptSystem
 		{
 			Name = "Sandbox.Game.Scripts",
 			ReuseUnchangedAssembly = true,
+			AllowAdditionalAssemblies = true,
 			CanReuseAssembly = CanReuseAssembly,
-			DeclarationAttributes = DeclarationAttributes,
-			DeclarationAttributesKey = declaration => DeclarationAttributesKey( declaration ),
+			SourceLocationAttribute = SourceLocationConstructor,
+			XmlSummaryAttribute = DescriptionConstructor,
 			FieldInitializerAttribute = typeof( Upgraders.InitializedByAttribute ).GetConstructor( [typeof( string )] ),
 			AssemblyChanged = ReplaceAssembly,
 			TypesAdded = AddTypes
@@ -114,7 +126,6 @@ public sealed partial class ScriptSystem
 	{
 		if ( !Module.IsFaulted ) return;
 
-		Module.StopWarmup();
 		Module.Dispose();
 		Module = CreateModule();
 		// Keep the authored sources and global store. The fresh module needs every named file compiled again.
@@ -141,14 +152,12 @@ public sealed partial class ScriptSystem
 		}
 		_fileLoadError = null;
 		RecoverFaultedModule();
-		Module.StopWarmup();
 		Module.SetStartupStore( "local", new() );
 		var result = Module.Execute( source, filePath );
 		_restoreOnTick = Module.IsFaulted;
-		if ( !Module.IsFaulted )
+		if ( !Module.IsFaulted && result.Success && Module.Assembly is null )
 		{
-			if ( result.Success && Module.Assembly is null ) UnregisterAssembly();
-			WarmMethods();
+			UnregisterAssembly();
 		}
 		return result.Success;
 	}
@@ -313,7 +322,6 @@ public sealed partial class ScriptSystem
 			return;
 		}
 		DetachNetworkFiles();
-		Module.StopWarmup();
 		Module.Dispose();
 		UnregisterAssembly();
 		_libraries.Clear();

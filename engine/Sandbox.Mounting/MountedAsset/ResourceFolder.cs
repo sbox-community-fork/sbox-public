@@ -96,17 +96,8 @@ public class ResourceFolder
 	/// </summary>
 	void AddResource( ResourceLoader resource, Dictionary<string, ResourceFolder> folders )
 	{
-		const string mountPrefix = "mount://";
-		var path = resource.Path.AsSpan();
-		if ( !path.StartsWith( mountPrefix, StringComparison.Ordinal ) )
-			return;
-
-		var afterMount = path[mountPrefix.Length..];
-		var firstSlash = afterMount.IndexOf( '/' );
-		if ( firstSlash == -1 )
-			return;
-
-		var relativePath = afterMount[(firstSlash + 1)..].Trim( '/' );
+		// The tree shows the spelling the mount authored; the loader's path is its lowercase identity
+		var relativePath = resource.RelativePath.AsSpan().Trim( '/' );
 		if ( relativePath.IsEmpty )
 			return;
 

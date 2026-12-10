@@ -1,4 +1,4 @@
-﻿using NativeEngine;
+using NativeEngine;
 using Sandbox.Resources;
 using System;
 
@@ -22,7 +22,7 @@ public static partial class AssetSystem
 		using var context = new ResourceCompileContextImp( _context );
 
 		var filename = context.AbsolutePath;
-		var extension = System.IO.Path.GetExtension( filename ).Trim( '.' );
+		var extension = System.IO.Path.GetExtension( filename ).Trim( '.' ).ToLowerInvariant();
 
 		if ( AssetType.Find( extension )?.IsUncompiled == true )
 			return false;
@@ -210,8 +210,11 @@ public static partial class AssetSystem
 
 	internal static async Task CompileGameResource( ResourceCompileContextImp context )
 	{
+		// Resolve the disk's real casing: the context names the lowercase identity.
+		var sourcePath = Sandbox.CaseInsensitivePhysicalFileSystem.ResolveNativeCasing( context.AbsolutePath );
+
 		// Get the json contents: the file's, or what a parent compile gave a child it generated
-		var jsonString = context.TryReadOverrideInput( out var input ) ? System.Text.Encoding.UTF8.GetString( input ) : System.IO.File.ReadAllText( context.AbsolutePath );
+		var jsonString = context.TryReadOverrideInput( out var input ) ? System.Text.Encoding.UTF8.GetString( input ) : System.IO.File.ReadAllText( sourcePath );
 
 		//
 		// Pre Feb-2023 we saved GameResources to keyvalues. Keep support for loading this
@@ -221,17 +224,36 @@ public static partial class AssetSystem
 		{
 			log.Trace( $"KeyValue format detected ({context.AbsolutePath}) - converting to json" );
 			var kv = EngineGlue.LoadKeyValues3( jsonString );
-			jsonString = EngineGlue.KeyValues3ToJson( kv.FindOrCreateMember( "data" ) );
-			kv.DeleteThis();
+			if ( kv.IsNull )
+			{
+				context.Fail( "Couldn't parse legacy KeyValues3 resource." );
+				return;
+			}
+
+			try
+			{
+				jsonString = EngineGlue.KeyValues3ToJson( kv.FindMember( "data" ) );
+			}
+			finally
+			{
+				kv.DeleteThis();
+			}
+
+			if ( string.IsNullOrEmpty( jsonString ) )
+			{
+				context.Fail( "Couldn't read the legacy KeyValues3 data member." );
+				return;
+			}
 		}
 
 		jsonString = await context.ScanJsonAsync( jsonString );
 
 		context.Data.WriteUtf8( jsonString );
 
-		// Write binary blob data to BLOB block if companion file exists, and compile again once one does
-		var blobPath = context.AbsolutePath + "_d";
-		context.AddCompileReference( blobPath, optional: true );
+		// Write binary blob data to BLOB block if companion file exists, and compile again once one does.
+		// AddBlobSidecar also tells native the sidecar belongs to this asset, or it prunes it from the mod.
+		context.AddBlobSidecar();
+		var blobPath = Asset.ResolveRelatedFilePath( sourcePath, "_d" );
 		if ( System.IO.File.Exists( blobPath ) )
 		{
 			var blobData = System.IO.File.ReadAllBytes( blobPath );

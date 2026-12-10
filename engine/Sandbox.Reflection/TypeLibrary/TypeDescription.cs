@@ -375,9 +375,23 @@ public sealed class TypeDescription : ISourceLineProvider
 		library = lib;
 	}
 
+	// A script can span multiple CLR images while keeping one serialized type identity.
+	private static readonly ConditionalWeakTable<Assembly, string> IdentityAssemblyNames = new();
+
+	internal static void SetIdentityAssemblyName( Assembly image, string name )
+	{
+		IdentityAssemblyNames.AddOrUpdate( image, name );
+	}
+
+	internal static string GetIdentityAssemblyAlias( Assembly image )
+	{
+		return IdentityAssemblyNames.TryGetValue( image, out var name ) ? name : null;
+	}
+
 	internal static int GetTypeIdentity( Type type )
 	{
-		return $"{type.FullName},{type.Assembly.FullName.Split( "," ).FirstOrDefault()}".FastHash();
+		var name = GetIdentityAssemblyAlias( type.Assembly ) ?? type.Assembly.FullName.Split( "," ).FirstOrDefault();
+		return $"{type.FullName},{name}".FastHash();
 	}
 
 	/// <summary>
@@ -1158,12 +1172,24 @@ public sealed class TypeDescription : ISourceLineProvider
 			var constraints = param.GetGenericParameterConstraints();
 			foreach ( var constraint in constraints )
 			{
+				// Constraints using the type's own parameters (where T : IFoo<T>) are checked by the runtime below
+				if ( constraint.ContainsGenericParameters )
+					continue;
+
 				if ( !constraint.IsAssignableFrom( arg ) )
 					return null;
 			}
 		}
 
-		return TargetType.MakeGenericType( typeArgs );
+		try
+		{
+			return TargetType.MakeGenericType( typeArgs );
+		}
+		catch ( ArgumentException )
+		{
+			// An argument breaks a constraint
+			return null;
+		}
 	}
 
 

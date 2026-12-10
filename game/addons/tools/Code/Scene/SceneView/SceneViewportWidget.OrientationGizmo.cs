@@ -126,6 +126,11 @@ public partial class SceneViewportWidget
 					if ( Overlay.IsValid() )
 						Overlay.Cursor = CursorShape.Blank;
 					Application.UnscaledCursorPosition = _gizmoLockCursor;
+
+					// The lock is a warp, and warps are dropped for as long as a button is held, so a
+					// drag that actually moves the pointer escapes it until the release. That is the
+					// whole reason the pin exists - re-issue it as fake motion.
+					X11TestAssist.FireAtNative( Renderer, _gizmoLockCursor );
 				}
 			}
 			else
@@ -381,7 +386,7 @@ internal sealed class OrientationGizmoSceneObject : SceneCustomObject
 				continue;
 
 			var dir = delta / length;
-			var across = new Vector2( -dir.y, dir.x ) * (p.Size * 0.5f);
+			var across = dir.Perpendicular * (p.Size * 0.5f);
 			var color = p.Color.ToColor32();
 			var topLeft = new Vertex( p.A - across, new Vector2( 0, 0 ), color );
 			var topRight = new Vertex( p.B - across, new Vector2( 1, 0 ), color );

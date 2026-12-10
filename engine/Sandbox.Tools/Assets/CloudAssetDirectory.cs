@@ -1,4 +1,4 @@
-﻿using LiteDB;
+using LiteDB;
 using System;
 using System.Collections.Concurrent;
 using System.Threading;
@@ -264,20 +264,10 @@ internal class CloudAssetDirectory : IDisposable
 
 	void AddLinkToCache( PackageFile link )
 	{
-		if ( !linksByPath.TryGetValue( link.Path, out var byPath ) )
-		{
-			byPath = new List<PackageFile>();
-			linksByPath[link.Path] = byPath;
-		}
-		byPath.Add( link );
+		linksByPath.GetOrCreate( link.Path ).Add( link );
 
 		var key = (link.Package, link.Revision);
-		if ( !linksByPackage.TryGetValue( key, out var byPackage ) )
-		{
-			byPackage = new List<PackageFile>();
-			linksByPackage[key] = byPackage;
-		}
-		byPackage.Add( link );
+		linksByPackage.GetOrCreate( key ).Add( link );
 	}
 
 	void RemoveLinksFromCache( string package, long revision )
@@ -630,8 +620,9 @@ internal class CloudAssetDirectory : IDisposable
 	/// </summary>
 	internal Package FindPackage( string absolutePath, string relativePath )
 	{
-		// Normalizing adds a leading slash ("/c:/...") that Windows can't open, so delete with the original path
-		var filePath = absolutePath;
+		// The normalized path is an identity/check key, never a System.IO filename: normalizing adds a
+		// leading slash ("/c:/...") that Windows can't open, so delete with the original path.
+		var physicalPath = absolutePath;
 		absolutePath = absolutePath.NormalizeFilename( true );
 		relativePath = relativePath.NormalizeFilename( true );
 
@@ -642,11 +633,7 @@ internal class CloudAssetDirectory : IDisposable
 		{
 			Log.Warning( $"Was unable to determine package for {relativePath}.. Absolute path: {absolutePath}" );
 
-			try
-			{
-				System.IO.File.Delete( filePath );
-			}
-			catch { } // ignore errors, we'll try again next time
+			DeleteOrphanedFile( physicalPath );
 
 			return null;
 		}
@@ -660,6 +647,17 @@ internal class CloudAssetDirectory : IDisposable
 		}
 
 		return null;
+	}
+
+	internal static void DeleteOrphanedFile( string physicalPath )
+	{
+		try
+		{
+			// Prefer the caller's exact spelling, resolving legacy identities only if needed.
+			var path = Sandbox.CaseInsensitivePhysicalFileSystem.ResolveNativeCasing( physicalPath.NormalizeFilename( false, false ) );
+			System.IO.File.Delete( path );
+		}
+		catch { } // ignore errors, we'll try again next time
 	}
 
 	/// <summary>

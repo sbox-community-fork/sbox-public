@@ -54,8 +54,13 @@ internal class ToolsDll : IToolsDll
 		}
 	}
 
+	/// <summary>
+	/// Initialize editor services and register the tools assembly.
+	/// </summary>
 	public void Bootstrap()
 	{
+		using var timing = ProfileScope.Open( "ToolsDll.Bootstrap" );
+
 		EditorEvent.Init();
 		EditorEvent.RegisterAssembly( Global.Assembly );
 
@@ -166,14 +171,11 @@ internal class ToolsDll : IToolsDll
 		//
 		// Compile our base projects first
 		//
-		using ( var _ = Sandbox.Engine.Bootstrap.StartupTiming?.ScopeTimer( "Tools - Compile Base Projects" ) )
+		if ( !await Project.CompileAsync() )
 		{
-			if ( !await Project.CompileAsync() )
-			{
-				// If we can't compile base projects, bail - everything will be fucked
-				// Doesn't need to be descriptive because it's either we've fucked it, or the user has edited base files and fucked it.
-				throw new System.Exception( "Base projects failed to compile. Can't continue. (Check log file)" );
-			}
+			// If we can't compile base projects, bail - everything will be fucked
+			// Doesn't need to be descriptive because it's either we've fucked it, or the user has edited base files and fucked it.
+			throw new System.Exception( "Base projects failed to compile. Can't continue. (Check log file)" );
 		}
 
 		// Rebuild content path now because some projects are added during bootstrap
@@ -296,9 +298,9 @@ internal class ToolsDll : IToolsDll
 	{
 		log.Trace( $"OnPackageInstalled: {package.Package.FullIdent} {context}" );
 
-		// A game's packages stay out of the editor, except local mount projects: the editor registers their mounts, and
-		// the game install of an open mount project enrolls the assembly it compiled after its local install.
-		if ( context == "game" && package.Package is not LocalPackage { TypeName: "mount" } ) return;
+		// A game's packages stay out of the editor, except local addon and mount projects. The game install of the open
+		// project enrolls the assemblies it compiled after its local install, and the editor registers a mount's mounts.
+		if ( context == "game" && package.Package is not LocalPackage { TypeName: "addon" or "mount" } ) return;
 
 		// only load if a tools context
 		if ( context != "tools" && context != "hammer" && package.Package is not LocalPackage ) return;
@@ -319,11 +321,13 @@ internal class ToolsDll : IToolsDll
 		if ( modifiers.HasFlag( KeyboardModifiers.Alt ) ) keys = "ALT+" + keys;
 		if ( modifiers.HasFlag( KeyboardModifiers.Ctrl ) ) keys = "CTRL+" + keys;
 
+		// OnKey records the delivery in the shared ledger before running this, so the
+		// concurrent Qt event for the same press finds it fresh and suppresses its own invoke.
 		EditorShortcuts.Invoke( keys, true );
 
-		// This is really just here for F5, if we stop the game session and defocus the game window, Qt is going to then run it's event
+		// Note: this also covers F5, where stopping the game session defocuses the
+		// game window and Qt then runs its own event for the same press.
 		// The other option is, do we need to run EditorShortcuts from game mode? What is there other than F5?
-		EditorShortcuts._timeSinceGlobalShortcut = 0;
 	}
 
 	public void Spin()
@@ -397,6 +401,8 @@ internal class ToolsDll : IToolsDll
 			return new( window, RenderSettings.Instance.VSync );
 		}
 	}
+
+	public Vector2? PlayWidgetMouseOffset => GameMode.PlayWidgetMouseOffset;
 
 	public async Task OnInitializeHost()
 	{

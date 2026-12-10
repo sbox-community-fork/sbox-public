@@ -26,7 +26,7 @@ internal sealed partial class BorealisVulkanRenderBackend
 		if ( list is not null ) return false;
 		if ( source.w != destination.w || source.h != destination.h || source.w <= 0 || source.h <= 0 ) return false;
 
-		var handle = TextureOf( texture );
+		var (handle, viewLayout) = ReadSourceOf( texture );
 		var info = gpu.InfoOf( handle );
 		if ( mip < 0 ) return false;
 
@@ -60,9 +60,56 @@ internal sealed partial class BorealisVulkanRenderBackend
 		var readback = AcquirePixelReadback( size, out var kept );
 		try
 		{
-			var bytes = ReadTextureToBuffer( handle, readback, mip, volume ? 0 : slice )
+			var bytes = ReadTextureToBuffer( handle, readback, mip, volume ? 0 : slice, viewLayout )
 				.Slice( (int)(volume ? sliceBytes * slice : 0), (int)sliceBytes );
 			return CopyPixels( bytes, read.Format, info.Format.IsCompressed(), width, height, source, destination, data, format, pixel, stride );
+		}
+		finally
+		{
+			if ( !kept ) gpu.Destroy( readback );
+		}
+	}
+
+	/// <summary>
+	/// A box of a volume's mip from one copy of it. Reading a slice at a time copies the whole volume for each, which for a
+	/// big one is gigabytes of readback and a GPU wait apiece.
+	/// </summary>
+	public override unsafe bool ReadPixels3D( Texture texture, (int X, int Y, int Z, int Width, int Height, int Depth) source, int mip, (int Width, int Height) destination, IntPtr data, ImageFormat format )
+	{
+		FromMain();
+		var handle = TextureOf( texture );
+		var info = gpu.InfoOf( handle );
+
+		// A streamed volume with mips missing, or anything that isn't a plain volume, goes a slice at a time
+		if ( info.Dimension != TextureDimension.Texture3D || info.Samples > 1 || MipsShort( texture.Width, info.Width ) != 0 )
+			return base.ReadPixels3D( texture, source, mip, destination, data, format );
+
+		if ( list is not null ) return false;
+		if ( source.Width != destination.Width || source.Height != destination.Height ) return false;
+
+		var pixel = NativeEngine.ImageLoader.GetMemRequired( 1, 1, 1, 1, format );
+		var slices = Math.Max( info.Depth >> mip, 1 );
+		int width = Math.Max( info.Width >> mip, 1 ), height = Math.Max( info.Height >> mip, 1 );
+		if ( pixel <= 0 || mip < 0 || mip >= info.Mips || ReadFormatOf( info.Format ) is not { } read ) return false;
+		if ( source.X < 0 || source.Y < 0 || source.Z < 0 || source.X + source.Width > width || source.Y + source.Height > height || source.Z + source.Depth > slices ) return false;
+		if ( ReadbackBytes( info, mip ) is not { } size ) return false;
+
+		var sliceBytes = size / slices;
+		var from = new NativeRect { x = source.X, y = source.Y, w = source.Width, h = source.Height };
+		var to = new NativeRect { x = 0, y = 0, w = destination.Width, h = destination.Height };
+		var stride = destination.Width * pixel;
+
+		var readback = AcquirePixelReadback( size, out var kept );
+		try
+		{
+			var bytes = ReadTextureToBuffer( handle, readback, mip, 0 );
+			for ( int z = 0; z < source.Depth; z++ )
+			{
+				var slice = bytes.Slice( sliceBytes * (source.Z + z), sliceBytes );
+				if ( !CopyPixels( slice, read.Format, info.Format.IsCompressed(), width, height, from, to, data + (nint)((long)stride * destination.Height * z), format, pixel, stride ) ) return false;
+			}
+
+			return true;
 		}
 		finally
 		{
@@ -163,12 +210,18 @@ internal sealed partial class BorealisVulkanRenderBackend
 		return pixelReadback;
 	}
 
-	Span<byte> ReadTextureToBuffer( TextureHandle handle, BufferHandle readback, int mip = 0, int layer = 0 )
+	/// <summary>
+	/// Copies a mip and layer of <paramref name="handle"/> into <paramref name="readback"/> and waits for it. A texture a view
+	/// drew (<paramref name="viewLayout"/>) is left in that view's layout, where Borealis's frames expect it.
+	/// </summary>
+	Span<byte> ReadTextureToBuffer( TextureHandle handle, BufferHandle readback, int mip = 0, int layer = 0, ImageLayout? viewLayout = null )
 	{
 		SubmitUploads();
 		var copy = gpu.BeginCommandList( QueueType.Graphics, "Readback" );
 		context.Begin( copy );
+		if ( viewLayout is { } layout ) context.Track( handle, layout );
 		context.CopyToBuffer( handle, readback, mip, layer );
+		if ( viewLayout is { } restore ) context.PrepareNative( handle, restore, false );
 		context.Finish();
 		using ( Sandbox.Rendering.RenderSync.Readback( "Texture.GetPixels" ) ) gpu.Wait( gpu.Submit( copy ) );
 		return gpu.Map( readback );

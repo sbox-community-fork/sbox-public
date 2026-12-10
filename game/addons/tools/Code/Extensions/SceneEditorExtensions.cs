@@ -47,8 +47,14 @@ public static class SceneEditorExtensions
 	}
 
 	/// <summary>
-	/// Locks the cursor to a specific widget. If we go outside it, this function will
-	/// wrap the cursor around nicely.
+	/// Locks the cursor to a specific widget. If we go outside it, the cursor is carried across to
+	/// the opposite side, so a turn can run past the edge of the viewport instead of stopping at it.
+	/// <para>
+	/// The trigger rect is inset by <paramref name="margin"/>, which is what keeps the pointer inside
+	/// the widget: it is carried across while still over the viewport, so Qt goes on delivering what
+	/// it sees and the widget never notices the pointer leaving. Triggering at the true edge instead
+	/// would lose that, because the frame the pointer crosses it is the last one Qt reports.
+	/// </para>
 	/// </summary>
 	public static bool LockCursorToCanvas( Widget canvas, int margin = 16 )
 	{
@@ -64,12 +70,10 @@ public static class SceneEditorExtensions
 
 		Application.UnscaledCursorPosition += (newPos - pos) * canvas.DpiScale;
 
-		return true;
-	}
+		// Mid-drag the plain warp never lands under XWayland's grab; assist via XTEST.
+		X11TestAssist.Fire( canvas, newPos );
 
-	private static float RoundToNearest( float value, float step )
-	{
-		return (float)Math.Round( value / step ) * step;
+		return true;
 	}
 
 	public static bool IsDraggingCamera => Application.MouseButtons.HasFlag( MouseButtons.Middle );
@@ -132,7 +136,7 @@ public static class SceneEditorExtensions
 					// Determine increment/decrement based on current speed
 					var adjustment = (currentSpeed < 5.0f) ? 0.25f :
 									   (currentSpeed < 20.0f) ? 1.0f :
-									   RoundToNearest( currentSpeed * 0.1f, 2.5f );
+									   (currentSpeed * 0.1f).SnapToGrid( 2.5f );
 
 					currentSpeed += adjustment * Math.Sign( Application.MouseWheelDelta.y );
 					currentSpeed = Math.Clamp( currentSpeed, 0.25f, 100.0f );
