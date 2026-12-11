@@ -87,7 +87,7 @@ public sealed partial class WaterBody : Component, Component.ExecuteInEditor
 		UpdateRenderDomain( viewer, layout );
 		float rise = MathF.Max( 0.1f, CaptureDisplacement );
 		float horizontal = RenderHorizontalDisplacement;
-		var mesh = SurfaceMeshFor( layout, _renderHalfSize, rise, horizontal, ActiveMaterial );
+		var mesh = SurfaceMeshFor( layout, _renderHalfSize, rise, horizontal, RefractionMaterial ?? ActiveMaterial );
 		if ( _renderer.Model != mesh.Model )
 			_renderer.Model = mesh.Model;
 
