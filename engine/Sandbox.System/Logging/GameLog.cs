@@ -44,7 +44,7 @@ namespace Sandbox
 				var stream = e.Level == LogLevel.Error ? Console.Error : Console.Out;
 
 				Console.ForegroundColor = ConsoleColor.Cyan;
-				stream.Write( now.ToString( "hh:mm:ss " ) );
+				stream.Write( now.ToString( "HH:mm:ss " ) );
 
 				var logger = e.Logger ?? " ";
 				if ( logger.Length > 8 ) logger = logger.Substring( 0, 8 );
@@ -62,6 +62,16 @@ namespace Sandbox
 				for ( int i = 1; i < lines.Length; i++ )
 				{
 					stream.WriteLine( $"                 {lines[i]}" );
+				}
+
+				// The console is the only log a headless server usually keeps, so say what the exception was.
+				// One line only: a game that throws every frame shouldn't multiply its log size. The full stack
+				// trace still goes to the log file.
+				if ( logEvent.Exception is { } exception )
+				{
+					var baseException = exception.GetBaseException();
+					var firstLine = (baseException.Message ?? "").Split( '\n', '\r' )[0];
+					stream.WriteLine( $"                 {baseException.GetType().Name}: {firstLine}" );
 				}
 			}
 		}
@@ -82,7 +92,30 @@ namespace Sandbox
 
 			var sb = new StringBuilder();
 			UnwrapException( exception, sb );
+			AppendWrapperFrames( exception, sb );
 			return sb.ToString();
+		}
+
+		/// <summary>
+		/// The root cause leads, but the exceptions wrapping it (an invocation's) hold the frames that called into it.
+		/// Add theirs after it, innermost first, as the stack continues outward.
+		/// </summary>
+		private static void AppendWrapperFrames( Exception exception, StringBuilder sb )
+		{
+			var baseException = exception.GetBaseException();
+			var wrappers = new List<Exception>();
+
+			for ( var e = exception; e is not null && e != baseException; e = e.InnerException )
+				wrappers.Add( e );
+
+			for ( var i = wrappers.Count - 1; i >= 0; i-- )
+			{
+				if ( string.IsNullOrWhiteSpace( wrappers[i].StackTrace ) )
+					continue;
+
+				sb.AppendLine( "   --- End of inner exception stack trace ---" );
+				sb.AppendLine( wrappers[i].StackTrace );
+			}
 		}
 
 		private static void UnwrapException( Exception exception, StringBuilder sb )

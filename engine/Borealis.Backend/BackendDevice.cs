@@ -746,7 +746,11 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 	internal override long LightingFreeKey( ShaderParameters attributes ) => attributes is BackendParameters parameters ? parameters.LightingFreeKey : base.LightingFreeKey( attributes );
 
 	/// <summary>The resident cull's calls and assignments of the view.</summary>
-	internal override void ReleaseView( object view ) => ResidentCulls.ForgetView( view );
+	internal override void ReleaseView( object view )
+	{
+		ResidentCulls.ForgetView( view );
+		ReleaseVisibility( view );
+	}
 
 	/// <summary>A resident owner's fragment records and its draws' (tinted records, each mesh's draw records), for reuse.</summary>
 	internal override void ReleaseResident( object owner )
@@ -786,6 +790,13 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 
 	/// <summary>The plans kept for a resident list, made the first time.</summary>
 	internal GpuDrivenPlans PlansFor( object list ) => gpuDrivenPlans.GetValue( list, static _ => new() );
+
+	/// <summary>Retire a dropped list's plans, so the next frame frees their buffers (<see cref="ResidentCullState.BeginFrame"/>).</summary>
+	internal override void ReleaseResidentList( object list )
+	{
+		if ( gpuDrivenPlans.TryGetValue( list, out var plans ) ) plans.RetireAll();
+		gpuDrivenPlans.Remove( list );
+	}
 
 	/// <summary>When set, a copy of each GPU-culled call's batch records, for tests.</summary>
 	internal List<uint[]> GpuDrivenRecordLog { get; set; }
@@ -1536,7 +1547,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 				ahead.File = TextureStreamer.ReadWhole( Content, path );
 			}
 
-			var made = Make( path, streamed, ahead.File, ahead.Image, ahead.Staged );
+			var made = Make( path, streamed ? Content : null, ahead.File, ahead.Image, ahead.Staged );
 			if ( made is not null && ahead.Image.IsValid )
 			{
 				Uploads.Release( 0, Gpu.MemorySizeOf( ahead.Image ) );
@@ -1550,7 +1561,24 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 		}
 	}
 
-	BackendTexture Make( string path, bool streamed, TextureFile texture, TextureHandle image, BufferHandle staged )
+	internal BackendTexture CreateTexture( TextureFile file, string name ) => Make( name, null, file, default, default );
+
+	/// <summary>Read an image owned by the caller. All mip requests stay on the original search path.</summary>
+	internal BackendTexture ReadTexture( ContentFiles content, string path )
+	{
+		var stream = StreamTextures;
+		var file = TextureStreamer.ReadMips( content, path, stream ? TextureFile.Tail : 0 );
+		try
+		{
+			return Make( path, stream ? content : null, file, default, default );
+		}
+		finally
+		{
+			file?.Release();
+		}
+	}
+
+	BackendTexture Make( string path, ContentFiles streamSource, TextureFile texture, TextureHandle image, BufferHandle staged )
 	{
 		if ( texture is null ) return null;
 		if ( texture.Format == Format.Unknown ) return null;
@@ -1569,7 +1597,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 
 		var made = new BackendTexture( this, CreateTexture( texture, path, image, staged ), desc, path ) { Layout = ImageLayout.ShaderRead, Dimension = texture.Dimension };
 		// Track whole textures too so their images can move out of draining blocks.
-		if ( streamed && TextureStreamer.Streams( texture ) ) made.Stream = Streamer.Add( made, path, texture );
+		if ( streamSource is not null && TextureStreamer.Streams( texture ) ) made.Stream = Streamer.Add( made, streamSource, path, texture );
 		else Streamer.Keep( made );
 		return made;
 	}
@@ -1689,7 +1717,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 	/// missing 3D index or scalar textures. Atlas scale and offset are fractions of the texture depth.
 	/// </summary>
 	public ShaderParameters LightProbeVolumeParameters( GpuTexture probe, GpuTexture indices, GpuTexture scalars, Transform transform, Vector3 mins, Vector3 maxs,
-		float atlasZScale = 1.0f, float atlasZOffset = 0.0f )
+		float atlasZScale = 1.0f, float atlasZOffset = 0.0f, BBox atlasRegion = default )
 	{
 		if ( probe is not BackendTexture { Dimension: TextureDimension.Texture3D } ) return null;
 		if ( indices is not BackendTexture { Dimension: TextureDimension.Texture3D } ) indices = probe;
@@ -1710,13 +1738,33 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 		const int Layers = 6;
 		var info = Gpu.InfoOf( ((BackendTexture)probe).Handle );
 		var half = new Vector3( 0.5f / info.Width, 0.5f / info.Height, 0.5f / Math.Max( info.Depth, 1 ) );
+		var lower = new Vector3( 0, 0, atlasZOffset );
+		var upper = new Vector3( 1, 1, atlasZOffset + atlasZScale / Layers );
+		var cells = atlasRegion.Size;
+		if ( cells.x > 0 && cells.y > 0 && cells.z > 0 )
+		{
+			// Each face occupies a sixth of the atlas. Apply the cell region to the
+			// world-to-texture rows so the shader keeps its full face-to-face stride.
+			var dimensions = new Vector3( info.Width, info.Height, info.Depth / (float)Layers );
+			var scale = cells / dimensions;
+			var offset = atlasRegion.Mins / dimensions;
+			for ( int i = 0; i < 3; i++ )
+			{
+				rows[i] *= scale[i];
+				rows[i].w += offset[i];
+			}
+			atlasZScale = 1;
+			atlasZOffset = 0;
+			lower = offset.WithZ( offset.z / Layers );
+			upper = (offset + scale).WithZ( (offset.z + scale.z) / Layers );
+		}
 		var constants = new LightProbeVolumeConstants
 		{
 			Row0 = rows[0],
 			Row1 = rows[1],
 			Row2 = rows[2],
-			TextureMin = new Vector4( half.x, half.y, atlasZOffset + half.z, atlasZScale ),
-			TextureMax = new Vector4( 1 - half.x, 1 - half.y, atlasZOffset + atlasZScale / Layers - half.z, atlasZOffset ),
+			TextureMin = new Vector4( lower + half, atlasZScale ),
+			TextureMax = new Vector4( upper - half, atlasZOffset ),
 			Colour = new Vector4( 1, 1, 1, 0 ),
 			Probe = probe.BindlessIndex,
 			Indices = indices.BindlessIndex,
@@ -3957,6 +4005,9 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 		/// <summary>Whether its buffers and targets are made, which <see cref="VisibilityFor"/> sets last, under its lock.</summary>
 		public volatile bool Ready;
 
+		/// <summary>Its view was released (<see cref="ReleaseView"/>): workers still making its buffers destroy them instead.</summary>
+		public bool Released;
+
 		/// <summary>
 		/// Indices each of <see cref="Compacted"/> holds, cursor included: room for a triangle per sample of the view's depth
 		/// target (only triangles a sample shows are compacted), at most <see cref="VisibilityCompactedIndices"/>.
@@ -4443,7 +4494,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 
 		lock ( visibilityViews )
 		{
-			if ( state.PrepassCompacted.IsValid )
+			if ( state.PrepassCompacted.IsValid || state.Released )
 			{
 				foreach ( var made in (BufferHandle[])[stamps, jobs, compacted16, buffer] ) Gpu.Destroy( made );
 				return state.PrepassCompacted;
@@ -4601,6 +4652,25 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 		state.EmptySince = 0;
 	}
 
+	// A released view's visibility resources, freed now rather than when the GC collects the view: short-lived views (a
+	// ScenePanel per grid cell, a thumbnail per icon) otherwise pile up tens of MB each until the next collection
+	void ReleaseVisibility( object view )
+	{
+		lock ( visibilityViews )
+		{
+			if ( !visibilityViews.TryGetValue( view, out var state ) )
+			{
+				if ( !visibilityMaking.Contains( view ) ) return;
+				state = visibilityViews.GetValue( view, newVisibilityView ??= NewVisibilityView );
+			}
+
+			state.Released = true;
+			FreeVisibility( state );
+			GC.SuppressFinalize( state );
+			VisibilityViewsFreed++;
+		}
+	}
+
 	void FreeRetiredVisibility()
 	{
 		if ( retiredVisibility.IsEmpty ) return;
@@ -4654,7 +4724,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 			return made;
 		}
 
-		if ( !make && made is not { Ready: true } ) return null;
+		if ( !make && made is not { Ready: true } || made is { Released: true } ) return null;
 
 		// Let go for asking nothing: drawn plainly for a while, then made again to look once more
 		if ( made is { Ready: false, PlainSince: > 0 } plain )
@@ -4679,6 +4749,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 		lock ( visibilityViews )
 		{
 			var state = visibilityViews.GetValue( view, newVisibilityView ??= NewVisibilityView );
+			if ( state.Released ) return null;
 			if ( !state.Mask.IsValid )
 			{
 				var (mask, maskBits) = VisibilityMask();
@@ -4788,9 +4859,9 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 			lock ( visibilityViews )
 			{
 				state = visibilityViews.GetValue( view, newVisibilityView ??= NewVisibilityView );
-				if ( state.Ready || state.Mask.IsValid )
+				if ( state.Ready || state.Mask.IsValid || state.Released )
 				{
-					// Another caller installed the resources first.
+					// Another caller installed the resources first, or the view was released meanwhile.
 					foreach ( var made in (BufferHandle[])[mask, stamps, buffer, dirty, demand] ) Gpu.Destroy( made );
 					if ( idsCalls.IsValid ) Gpu.Destroy( idsCalls );
 					return;

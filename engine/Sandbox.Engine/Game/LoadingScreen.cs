@@ -18,6 +18,7 @@ public static class LoadingScreen
 			//Log.Info( $"Loading: {value}\n{new StackTrace( true ).ToString()}" );
 
 			_loading = value;
+			_shown = 0;
 			TextureWebStreaming.UpdateDownloadState();
 			Audio.AudioEngine.SetLoading( value );
 
@@ -33,6 +34,7 @@ public static class LoadingScreen
 				Progress = null;
 				StepFraction = null;
 				Package = null;
+				LoadProgress.Stop();
 			}
 
 			_changes++;
@@ -62,7 +64,58 @@ public static class LoadingScreen
 	/// art and what's new in it. Null before then, and when what's loading isn't a game.
 	/// Cleared when the loading screen is hidden.
 	/// </summary>
-	public static Package Package { get; internal set; }
+	public static Package Package
+	{
+		get => _package;
+		internal set
+		{
+			// The game's art comes in when it's known
+			if ( _package is null && value is not null ) _shown = 0;
+			_package = value;
+		}
+	}
+
+	static Package _package;
+	static RealTimeSince _shown;
+
+	/// <summary>
+	/// Show the running game's art and name - the screen loses them each time it hides, so a load within the game
+	/// (changing scene) puts them back.
+	/// </summary>
+	internal static void ShowGame()
+	{
+		if ( Application.GamePackage is not { } game ) return;
+
+		Media = game.LoadingScreen.MediaUrl;
+		Package = game;
+	}
+
+	/// <summary>
+	/// How long the loading screen and the game's art take to come in, matching the menu's loading overlay.
+	/// </summary>
+	const float IntroSeconds = 0.6f;
+
+	/// <summary>
+	/// Waits until the loading screen and the game's art have come in. Loading blocks the main thread in chunks, which
+	/// would stutter them.
+	/// </summary>
+	internal static async Task WaitForIntro( System.Threading.CancellationToken token = default )
+	{
+		var remaining = IntroSeconds - _shown;
+		if ( !IsVisible || remaining <= 0 ) return;
+
+		try { await Task.Delay( TimeSpan.FromSeconds( remaining ), token ); }
+		catch ( OperationCanceledException ) { }
+	}
+
+	/// <summary>
+	/// Show the loading screen as if it's already come in, so <see cref="WaitForIntro"/> doesn't wait.
+	/// </summary>
+	internal static void SkipIntro()
+	{
+		IsVisible = true;
+		_shown = IntroSeconds;
+	}
 
 	/// <summary>
 	/// A title to show
@@ -94,11 +147,9 @@ public static class LoadingScreen
 	static double _stepFraction = double.NaN;
 
 	/// <summary>
-	/// How far the whole game load is, 0 to 1, across all its stages - for a bar that keeps moving once the
-	/// downloads are done. 1 once it's made it into the game, so the screen can finish its bar on the way out; null
-	/// when no game is loading and the last one didn't make it, or a new screen's up before its load has begun.
+	/// How far the whole load is, 0 to 1, across all its stages - for a bar that keeps moving once the downloads are done.
 	/// </summary>
-	public static double? LoadFraction => Api.Activity.CurrentLoad is { Ended: false } ? LoadProgress.Fraction : LoadProgress.Completed ? 1 : null;
+	public static double? LoadFraction => LoadProgress.Completed ? 1 : LoadProgress.Running ? LoadProgress.Fraction : null;
 
 	/// <summary>
 	/// The downloads are all done: anything still waiting in <see cref="Downloads"/> was sized up in advance but turned
@@ -158,7 +209,7 @@ public static class LoadingScreen
 	/// cache, all at once, so <see cref="Downloads"/> knows the whole of it before the first byte comes
 	/// down. Ones that aren't packages, or are local, are skipped. With <paramref name="withReferences"/>,
 	/// everything they reference too, and everything that references - what installing them pulls in
-	/// (a game's libraries and the cloud assets it uses), less anything already installed. Package info
+	/// (the cloud assets a game uses), less anything already installed. Package info
 	/// and manifests only; nothing's downloaded. Waits at most <see cref="ReserveWait"/>.
 	/// </summary>
 	internal static async Task ReserveDownloads( IEnumerable<string> idents, System.Threading.CancellationToken token = default, bool withReferences = false )

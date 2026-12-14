@@ -927,6 +927,18 @@ public class GpuDrivenTests : RenderGpuTest
 			Frame();
 			Look( -100 );
 			Assert.AreEqual( 0, Different( near, Frame() ), "a fade turned back at once draws the near LOD alone, the frame it turns" );
+
+			// Change only the fade on an already resident group. All five centres are 100 to 129 units away,
+			// so even a batch that would switch off at halfway must still draw some pixels when it dithers.
+			instances.Fade = new DistanceFade( 20, 80 );
+			var gone = Settled();
+			Assert.IsTrue( Different( near, gone ) > 0, "past the fade end the instances disappear" );
+			instances.Fade = new DistanceFade( 20, 160 );
+			var fading = Settled();
+			Assert.IsTrue( Different( gone, fading ) > 0, "alpha-tested instances keep some pixels past halfway" );
+			Assert.IsTrue( Different( near, fading ) > 0, "the same instances also drop pixels" );
+			instances.Fade = default;
+			Assert.AreEqual( 0, Different( near, Settled() ), "removing the fade restores full coverage" );
 			Assert.AreEqual( 0, Device.ValidationErrors, "no validation errors" );
 		}
 		finally
@@ -1218,6 +1230,67 @@ public class GpuDrivenTests : RenderGpuTest
 		}
 		finally
 		{
+			Device.WaitIdle();
+			RenderHost.Current = previousHost;
+		}
+	}
+
+	/// <summary>
+	/// A small view (a thumbnail, a UI scene panel) draws without GPU-driven visibility, whose buffers cost tens of MB whatever
+	/// the view's size; a larger one makes them, and frees them as soon as its render system is disposed, not when the GC
+	/// collects its pass.
+	/// </summary>
+	[TestMethod]
+	[DoNotParallelize]
+	public void SmallViewsSkipVisibilityAndDisposedViewsFreeIt()
+	{
+		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true };
+		RequireGpuDrivenDepth( backend );
+
+		var previousHost = RenderHost.Current;
+		RenderHost.Current = new BackendRenderHost( backend );
+		try
+		{
+			using var target = ViewTarget.Create( new Vector2Int( Width, Height ), 1, TextureFormat.RGBA16161616F, TextureFormat.D32FS8, "Small view visibility test" );
+			var world = new RenderWorld();
+			var material = backend.CreateMaterial( "Small view visibility boxes", new Color( 0.5f, 0.6f, 0.4f ) );
+			var (rowMesh, fragments) = Boxes( backend, material, -120 );
+			world.Add( new AggregateObject( rowMesh, fragments ) { IsStatic = true } );
+
+			var view = new RenderView { Name = "Small view visibility test", FieldOfView = 70, ZNear = 4, ZFar = 4000, Viewport = new Rect( 0, 0, Width, Height ) };
+			view.Position = new Vector3( -400, 0, 200 );
+			view.Rotation = Rotation.LookAt( new Vector3( 1, 0, -0.15f ) );
+
+			int ViewsAfterFrames( int smallViewPixels )
+			{
+				Borealis.Features.AggregateRenderFeature.SmallViewPixels = smallViewPixels;
+				var system = new RenderSystem { ParallelRecording = false };
+				try
+				{
+					for ( int i = 0; i < 4; i++ )
+					{
+						backend.BeginFrame();
+						RenderHost.Current.NextFrame();
+						system.Render( world, view, target );
+						Device.WaitIdle();
+					}
+
+					return backend.VisibilityMemory().Count;
+				}
+				finally
+				{
+					system.Dispose();
+				}
+			}
+
+			Assert.AreEqual( 0, ViewsAfterFrames( Width * Height ), "a small view makes no visibility buffers" );
+			Assert.AreEqual( 1, ViewsAfterFrames( 0 ), "a larger view makes them" );
+			Assert.AreEqual( 0, backend.VisibilityMemory().Count, "the disposed system's view freed them" );
+			Assert.AreEqual( 0, Device.ValidationErrors, "no validation errors" );
+		}
+		finally
+		{
+			Borealis.Features.AggregateRenderFeature.SmallViewPixels = 0;
 			Device.WaitIdle();
 			RenderHost.Current = previousHost;
 		}

@@ -69,6 +69,7 @@ public class CodeGeneratorTests
 				static uint Token( StringToken value ) => value.Value;
 				static uint Identity( uint value ) => value;
 				public static uint Run() => Identity( Token( "ui.click" ) );
+				public static uint Unicode() => Identity( Token( "Épaule_左腕" ) );
 			}
 			""" );
 
@@ -77,6 +78,48 @@ public class CodeGeneratorTests
 		StringAssert.Contains( text, "StringToken.Literal" );
 		var assembly = Assembly.Load( Emit( result ) );
 		Assert.AreEqual( new StringToken( "ui.click" ).Value, assembly.GetType( "Probe" ).GetMethod( "Run" ).Invoke( null, null ) );
+		Assert.AreEqual( new StringToken( "Épaule_左腕" ).Value, assembly.GetType( "Probe" ).GetMethod( "Unicode" ).Invoke( null, null ) );
+	}
+
+	[TestMethod]
+	[DataRow( CodeGenProfile.CSharp )]
+	[DataRow( CodeGenProfile.Script )]
+	public async Task BoneLiteralsSelectTokenOverloadsIncludingNamedArguments( CodeGenProfile profile )
+	{
+		var generator = CreateGenerator();
+		generator.Profile = profile;
+		const string source = """
+			public static class Probe
+			{
+				public static void Run( SkinnedModelRenderer renderer, SceneModel sceneModel, Model model )
+				{
+					renderer.TryGetBoneTransform( tx: out var world, boneName: "hand_R" );
+					renderer.TryGetBoneTransformLocal( "hand_R", out var local );
+					renderer.TryGetBoneTransformAnimation( "hand_R", out var animation );
+					renderer.GetBoneObject( "hand_R" );
+					model.Bones.GetBone( "hand_R" );
+					model.Bones.HasBone( "hand_R" );
+					model.Bones.GetBone( "ÉPAULE" );
+					model.GetBoneTransform( "hand_R" );
+					sceneModel.GetBoneWorldTransform( "hand_R" );
+					sceneModel.GetBoneLocalTransform( "hand_R" );
+				}
+			}
+			""";
+
+		// The IDE binds the original calls before the engine folds literals to tokens.
+		var tree = CSharpSyntaxTree.ParseText( "using Sandbox;\n" + source );
+		var compilation = CSharpCompilation.Create( "BoneCalls", [tree], References,
+			new CSharpCompilationOptions( OutputKind.DynamicallyLinkedLibrary ) );
+		var diagnostics = compilation.GetDiagnostics().Where( d => d.Severity == DiagnosticSeverity.Error || d.Id == "CS0618" ).ToArray();
+		Assert.AreEqual( 0, diagnostics.Length, string.Join( "\n", diagnostics.Select( d => d.ToString() ) ) );
+
+		generator.AddFile( "Probe.cs", source );
+
+		var result = await generator.GenerateAsync();
+		var text = result.Files.Single( x => x.Path == "Probe.cs" ).Text;
+		Assert.AreEqual( 10, text.Split( "global::Sandbox.StringToken.Literal" ).Length - 1 );
+		Emit( result );
 	}
 
 	/// <summary>
@@ -395,6 +438,59 @@ public class CodeGeneratorTests
 		Assert.IsFalse( first.Files.Any( file => file.SourcePath == "Types/Shared.cs" ) );
 		Emit( await target );
 		Assert.IsFalse( (await generator.GenerateAsync()).Files.Any( file => file.SourcePath == "Types/Shared.cs" ) );
+	}
+
+	/// <summary>
+	/// A pre-parsed companion obeys each generation's defines and retains its authored error location.
+	/// Replacing the same path with a target while a generation is in flight keeps the two inputs independent.
+	/// </summary>
+	[TestMethod]
+	public async Task ParsedCompanionsFollowSnapshotOptionsAndMappedLocations()
+	{
+		const string source = "#line 51 \"workshop/original.csx\"\n#if BROKEN\n#error consumed wrong branch\n#endif\npublic class Shared { }";
+		var generator = CreateGenerator();
+		generator.Defines = [];
+		generator.AddFile( "Probe.cs", "public class Probe : Shared { }" );
+		var tree = CSharpSyntaxTree.ParseText( source, CSharpParseOptions.Default, "old-path.cs", Encoding.UTF8 );
+		generator.AddCompanionTree( @"./Types\Shared.cs", tree );
+		var good = generator.GenerateAsync();
+
+		generator.Defines = ["BROKEN"];
+		var bad = generator.GenerateAsync();
+		generator.AddFile( "Types/Shared.cs", "public class Shared { }" );
+		var replacement = generator.GenerateAsync();
+
+		var compiled = await good;
+		Assert.IsTrue( compiled.Success, string.Join( "\n", compiled.Diagnostics ) );
+		Assert.IsFalse( compiled.Files.Any( f => f.SourcePath == "Types/Shared.cs" ) );
+
+		var error = (await bad).Diagnostics.First( d => d.Id == "CS1029" );
+		var line = error.Location.GetMappedLineSpan();
+		Assert.AreEqual( "workshop/original.csx", line.Path );
+		Assert.AreEqual( 52, line.StartLinePosition.Line + 1 );
+		Emit( await replacement );
+	}
+
+	/// <summary>
+	/// A script tree must be reparsed under the regular generator grammar, while Razor requires Razor source.
+	/// </summary>
+	[TestMethod]
+	public async Task ParsedCompanionsKeepRegularDiagnostics()
+	{
+		var generator = CreateGenerator();
+		const string source = "#r \"Missing.dll\"\npublic class Decl { }";
+		var script = CSharpSyntaxTree.ParseText( source, CSharpParseOptions.Default.WithKind( SourceCodeKind.Script ), "other.csx" );
+		Assert.ThrowsException<ArgumentException>( () => generator.AddCompanionTree( "Panel.razor", script ) );
+		generator.AddCompanionTree( "Types.csx", script );
+		var parsed = await generator.GenerateAsync();
+		generator.AddCompanionFile( "Types.csx", source );
+		var text = await generator.GenerateAsync();
+
+		Assert.IsFalse( parsed.Success );
+		CollectionAssert.AreEquivalent( text.Diagnostics.Select( d => d.ToString() ).ToArray(),
+			parsed.Diagnostics.Select( d => d.ToString() ).ToArray() );
+		Assert.IsTrue( generator.RemoveFile( "./Types.csx" ) );
+		Assert.IsTrue( (await generator.GenerateAsync()).Success );
 	}
 
 	/// <summary>

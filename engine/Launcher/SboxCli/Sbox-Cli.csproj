@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net11.0</TargetFramework>
 		<AssemblyName>sbox-cli</AssemblyName>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -14,6 +14,8 @@
 		<Compile Include="../../Sandbox.Engine/Systems/Mcp/Transport/McpWire.cs" Link="McpWire.cs" />
 		<!-- Project creation is shared with the launcher, so the CLI makes the same projects it does. -->
 		<Compile Include="../StandaloneTest/ProjectTemplateFiles.cs" Link="ProjectTemplateFiles.cs" />
+		<!-- The Linux launch environment is shared with the launcher, so a child the CLI owns starts the same way. -->
+		<Compile Include="../Shared/LaunchEnvironment.cs" Link="LaunchEnvironment.cs" />
 		<!-- The agent skill ships beside the executable, so every installation has the version that matches it. -->
 		<None Update="skills/**" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
 		<!-- The bootstrap skill that skill-install writes into agents. Facepunch/sbox-skills publishes the same file. -->

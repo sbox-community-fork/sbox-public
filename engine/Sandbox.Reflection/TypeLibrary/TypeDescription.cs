@@ -232,6 +232,32 @@ public sealed class TypeDescription : ISourceLineProvider
 	}
 
 	/// <summary>
+	/// Pointers and function pointers anywhere in a method's parameters or return type, or a property's indexer.
+	/// </summary>
+	static bool HasPointerSignature( MemberInfo member )
+	{
+		static bool IsPointerLike( Type type )
+		{
+			while ( type.HasElementType )
+			{
+				if ( type.IsPointer ) return true;
+				type = type.GetElementType();
+			}
+
+			return type.IsFunctionPointer;
+		}
+
+		return member switch
+		{
+			MethodInfo method => IsPointerLike( method.ReturnType ) || method.GetParameters().Any( p => IsPointerLike( p.ParameterType ) ),
+			MethodBase method => method.GetParameters().Any( p => IsPointerLike( p.ParameterType ) ),
+			PropertyInfo property => IsPointerLike( property.PropertyType ) || property.GetIndexParameters().Any( p => IsPointerLike( p.ParameterType ) ),
+			FieldInfo field => IsPointerLike( field.FieldType ),
+			_ => false
+		};
+	}
+
+	/// <summary>
 	/// Applies the catalog's member policy, including constructors supplied separately by consumers.
 	/// </summary>
 	internal bool ShouldExposeMember( MemberInfo member )
@@ -268,8 +294,8 @@ public sealed class TypeDescription : ISourceLineProvider
 			if ( methodInfo.IsSpecialName && MethodDescription.ClassifyOperator( methodInfo ) == OperatorKind.None ) return false;
 			if ( methodInfo.Name == "GetType" && methodInfo.DeclaringType == typeof( object ) ) return false;
 
-			// The safe builder's string conversions are part of its API, including the substring overload.
-			if ( methodInfo.Name == "ToString" && methodInfo.DeclaringType != typeof( SafeStringBuilder ) && !IsPrimitiveToString( methodInfo ) )
+			// A builder's string conversions are part of its API, including the substring overload.
+			if ( methodInfo.Name == "ToString" && methodInfo.DeclaringType != typeof( System.Text.StringBuilder ) && !IsPrimitiveToString( methodInfo ) )
 			{
 				return false;
 			}
@@ -322,6 +348,13 @@ public sealed class TypeDescription : ISourceLineProvider
 			return false;
 		}
 
+		// MethodDescription.Invoke goes through reflection, which takes an IntPtr for a pointer parameter,
+		// so a framework member such as StringBuilder.Append( char*, int ) would read any address
+		if ( isSystemType && HasPointerSignature( member ) )
+		{
+			return false;
+		}
+
 		//
 		// Members with [Expose] or [ActionGraphInclude] are always exposed
 		//
@@ -330,6 +363,10 @@ public sealed class TypeDescription : ISourceLineProvider
 
 		if ( member.HasAttribute( typeof( ActionGraphIncludeAttribute ) ) )
 			return true;
+
+		// An internal engine type can inherit [Expose] from a public base, but its own plain public members aren't API
+		if ( !isSystemType && IsExposedOnlyByInheritance( member.DeclaringType ) && !IsAnnotated( member ) && !IsOverride( member ) )
+			return library.ShouldExposePrivateMember?.Invoke( member ) ?? false;
 
 		//
 		// Sandbox.* and intrinsic types from System.* - allow public and protected (family)
@@ -359,6 +396,19 @@ public sealed class TypeDescription : ISourceLineProvider
 		return library.ShouldExposePrivateMember?.Invoke( member ) ?? false;
 	}
 
+	static bool IsExposedOnlyByInheritance( Type type ) => !type.IsVisible && !DeclaresExposure( type );
+
+	// Attributes beyond the compiler's and the docs the code generator adds, such as [Property], [Sync] or [Rpc]
+	static bool IsAnnotated( MemberInfo member ) => member.CustomAttributes.Any( x => x.AttributeType.Namespace?.StartsWith( "System" ) != true
+		&& x.AttributeType != typeof( DescriptionAttribute ) && x.AttributeType != typeof( Sandbox.Internal.SourceLocationAttribute ) );
+
+	static bool IsOverride( MemberInfo member ) => (member as MethodInfo ?? (member as PropertyInfo)?.GetMethod ?? (member as PropertyInfo)?.SetMethod) is { } method
+		&& method.GetBaseDefinition().DeclaringType != method.DeclaringType;
+
+	static bool DeclaresExposure( Type type ) => System.Attribute.IsDefined( type, typeof( ExposeAttribute ), false )
+		|| System.Attribute.IsDefined( type, typeof( LibraryAttribute ), false )
+		|| (type.IsNestedPublic && DeclaresExposure( type.DeclaringType ));
+
 	internal static TypeDescription Create( TypeLibrary typeLibrary, Type type, bool dynamicAssembly, TypeDescription target )
 	{
 		target ??= new TypeDescription( typeLibrary );
@@ -375,9 +425,23 @@ public sealed class TypeDescription : ISourceLineProvider
 		library = lib;
 	}
 
+	// A script can span multiple CLR images while keeping one serialized type identity.
+	private static readonly ConditionalWeakTable<Assembly, string> IdentityAssemblyNames = new();
+
+	internal static void SetIdentityAssemblyName( Assembly image, string name )
+	{
+		IdentityAssemblyNames.AddOrUpdate( image, name );
+	}
+
+	internal static string GetIdentityAssemblyAlias( Assembly image )
+	{
+		return IdentityAssemblyNames.TryGetValue( image, out var name ) ? name : null;
+	}
+
 	internal static int GetTypeIdentity( Type type )
 	{
-		return $"{type.FullName},{type.Assembly.FullName.Split( "," ).FirstOrDefault()}".FastHash();
+		var name = GetIdentityAssemblyAlias( type.Assembly ) ?? type.Assembly.FullName.Split( "," ).FirstOrDefault();
+		return $"{type.FullName},{name}".FastHash();
 	}
 
 	/// <summary>
@@ -1158,12 +1222,24 @@ public sealed class TypeDescription : ISourceLineProvider
 			var constraints = param.GetGenericParameterConstraints();
 			foreach ( var constraint in constraints )
 			{
+				// Constraints using the type's own parameters (where T : IFoo<T>) are checked by the runtime below
+				if ( constraint.ContainsGenericParameters )
+					continue;
+
 				if ( !constraint.IsAssignableFrom( arg ) )
 					return null;
 			}
 		}
 
-		return TargetType.MakeGenericType( typeArgs );
+		try
+		{
+			return TargetType.MakeGenericType( typeArgs );
+		}
+		catch ( ArgumentException )
+		{
+			// An argument breaks a constraint
+			return null;
+		}
 	}
 
 

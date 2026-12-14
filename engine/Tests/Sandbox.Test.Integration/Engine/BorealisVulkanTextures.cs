@@ -1015,6 +1015,31 @@ public class BorealisVulkanTexturesTest
 			texture.MarkUsed( size );
 			borealis.Services.Streamer.Update();
 			Assert.AreEqual( stream.TopFor( size ), stream.Asked, "the size reached the streamer" );
+
+			// Binding that texture to another material goes through a leased view of the same streamed image.
+			using var view = (Borealis.Backend.BackendTexture)borealis.BorealisViewOf( texture );
+			Assert.AreSame( stream, view.Stream );
+			Assert.AreEqual( stream.Texture.Width, view.Width );
+			Assert.AreEqual( stream.Texture.Height, view.Height );
+			Assert.AreEqual( stream.Mips, view.Mips );
+			borealis.Services.AskTexture( view, stream.MaxSide );
+			borealis.Services.Streamer.Update();
+			Assert.AreEqual( 0, stream.Asked, "drawing the view can ask its source for full detail" );
+
+			// A separately loaded copy must also stream, even without an originating material.
+			using var scoped = TextureStreamSource.Load( stream.Content, stream.Path );
+			Assert.IsNull( scoped.InitialPixels );
+			Assert.IsTrue( scoped.MadeAtRunTime, "world rendering must bind the image instead of resolving the resource path again" );
+			using var copy = Texture.Create( 1, 1 ).WithData( new byte[4] ).Finish();
+			copy.CopyFrom( scoped );
+			using var bound = (Borealis.Backend.BackendTexture)borealis.BorealisViewOf( copy );
+			Assert.AreSame( stream.Content, bound.Stream.Content );
+			Assert.IsTrue( bound.Stream.ResidentTop > 0 );
+			using var full = Texture.FromVtex( stream.Content.Read( stream.Path ) );
+			Assert.AreEqual( full.GetPixel( 7, 3 ), copy.GetPixel( 7, 3 ), "readback includes nonresident detail" );
+			copy.Clear( Color.Red );
+			Assert.IsNull( TextureStreamSource.SourceOf( copy ) );
+			Assert.IsNotNull( TextureStreamSource.SourceOf( scoped ) );
 		}
 		finally
 		{
@@ -1558,5 +1583,39 @@ public class BorealisVulkanTexturesTest
 		Assert.IsTrue( center.a > 0.9f && (center.r + center.g + center.b) > 0.1f, $"expected lit box at center, got {center}" );
 		Assert.IsTrue( corner.a < 0.05f, $"expected transparent background at corner, got {corner}" );
 		Assert.AreEqual( errorsBefore, borealis.ValidationErrors, "no Vulkan validation errors" );
+	}
+
+	/// <summary>
+	/// Mipmapped runtime textures (<see cref="Bitmap.ToTexture"/>) set <c>TSPEC_RENDER_TARGET</c> for mip
+	/// generation without <c>TSPEC_UAV</c>. They must not allocate bindless storage texture slots (which only have 4096
+	/// entries), while real color render targets that request <c>TSPEC_UAV</c> keep theirs.
+	/// </summary>
+	[TestMethod]
+	public void MipmappedRuntimeTextureDoesNotUseStorageSlot()
+	{
+		RequireVulkan();
+		ThreadSafe.MarkMainThread();
+		using var borealis = BorealisVulkanRenderBackend.Create( validation: true );
+
+		using var bitmap = new Bitmap( 32, 32 );
+		bitmap.Clear( Color.Red );
+		using var mipmapped = bitmap.ToTexture( true );
+		Assert.IsTrue( mipmapped.Mips > 1 && mipmapped.IsRenderTarget && !mipmapped.UAVAccess );
+
+		var mipHandle = borealis.TextureOf( mipmapped );
+		Assert.IsFalse( borealis.Device.InfoOf( mipHandle ).Usage.HasFlag( Borealis.Vulkan.TextureUsage.Storage ), "mipmapped bitmap texture must not allocate a storage slot" );
+		Assert.IsTrue( borealis.Device.StorageIndex( mipHandle ) < 0 );
+
+		using var placeholder = Texture.Create( 1, 1 ).WithData( new byte[4] ).Finish();
+		placeholder.CopyFrom( mipmapped );
+		var copiedHandle = borealis.TextureOf( placeholder );
+		Assert.IsFalse( borealis.Device.InfoOf( copiedHandle ).Usage.HasFlag( Borealis.Vulkan.TextureUsage.Storage ), "CopyFrom of a mipmapped bitmap texture must not allocate a storage slot" );
+		Assert.IsTrue( borealis.Device.StorageIndex( copiedHandle ) < 0 );
+
+		using var target = Texture.CreateRenderTarget().WithSize( 16, 16 ).WithFormat( ImageFormat.RGBA8888 ).Create();
+		var targetHandle = borealis.TextureOf( target );
+		Assert.IsTrue( borealis.Device.InfoOf( targetHandle ).Usage.HasFlag( Borealis.Vulkan.TextureUsage.Storage ), "color render targets with TSPEC_UAV keep storage access" );
+		Assert.IsTrue( borealis.Device.StorageIndex( targetHandle ) >= 0 );
+		Assert.AreEqual( 0, borealis.ValidationErrors );
 	}
 }

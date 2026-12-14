@@ -37,6 +37,8 @@ public static partial class Graphics
 	/// </summary>
 	internal static void Initialize( bool draw )
 	{
+		using var timing = ProfileScope.Open( "Graphics.Initialize" );
+
 		IsAvailable = draw;
 
 		if ( IsAvailable && RenderBackend.Default is HeadlessRenderBackend )
@@ -68,7 +70,15 @@ public static partial class Graphics
 			// once, unless -wait-for-shaders (draws wait for each, as tests and captures do)
 			Borealis.Backend.SurfaceShaders.CompileInBackgroundByDefault = !Sandbox.Utility.CommandLine.HasSwitch( "-wait-for-shaders" );
 			CameraComponent.DrawsWaitForPipelines = Sandbox.Utility.CommandLine.HasSwitch( "-wait-for-shaders" );
-			_borealisVulkan = BorealisVulkanStartup.Create( () => BorealisVulkanRenderBackend.Create( validation, LogDeviceMessage, presentation: true, frames: true, markers: markers, pipelineCacheFolder: pipelineCache, gpuAssisted: gpuAssisted, syncValidation: syncValidation, gpuAssistedDescriptors: gpuAssistedDescriptors, passMarkers: passMarkers, gpuDiagnostics: gpuDiagnostics, crashDumpFolder: EngineFileSystem.Root.GetFullPath( "/" ) ), b =>
+
+			BorealisVulkanStartup.DisableSwitchableGraphicsLayer();
+
+			// With VR on, the headset's runtime picks the GPU and adds extensions
+			_borealisVulkan = BorealisVulkanStartup.Create( () => VR.VRSystem.CreateDevice( required => BorealisVulkanRenderBackend.Create(
+				validation, LogDeviceMessage, presentation: true, frames: true, markers: markers, pipelineCacheFolder: pipelineCache,
+				gpuAssisted: gpuAssisted, syncValidation: syncValidation, gpuAssistedDescriptors: gpuAssistedDescriptors,
+				passMarkers: passMarkers, gpuDiagnostics: gpuDiagnostics, crashDumpFolder: EngineFileSystem.Root.GetFullPath( "/" ),
+				required: required ) ), b =>
 			{
 				// With -wait-for-shaders a draw also makes its pipeline where it's asked for instead of on the builders, and a draw
 				// redrawn every frame for its shader variant rather than having it made on a worker, so the first frame a test or
@@ -99,7 +109,7 @@ public static partial class Graphics
 			} );
 			RenderBackend.SetDefault( _borealisVulkan );
 			var adapter = _borealisVulkan.Device.Adapter;
-			SystemInfo.SetBorealisVulkan( adapter.Name, adapter.DriverVersion, adapter.DeviceLocalBytes, adapter.Integrated );
+			SystemInfo.SetGpu( adapter.Name, adapter.DriverVersion, adapter.DeviceLocalBytes, adapter.Integrated );
 
 			// The GPU in every native crash report, as native's renderer put it there once its device was made
 			BorealisVulkanCrashReports.Instance.UpdateGpu( adapter );
@@ -148,6 +158,8 @@ public static partial class Graphics
 			// The windows' swap chains go first, once the render thread has drawn the frame handed to it
 			BorealisVulkanRenderBackend.JoinRenderThread();
 			BorealisVulkanWindow.DisposeAll();
+			// The headset's session and swap chain live on the device
+			VR.VRSystem.Shutdown();
 			RenderBackend.SetDefault( null );
 			_borealisVulkan.Dispose();
 			_borealisVulkan = null;
@@ -608,6 +620,8 @@ public static partial class Graphics
 		get => _state.renderTarget;
 		set
 		{
+			ThreadSafe.AssertIsMainThread();
+
 			if ( _state.renderTarget == value )
 				return;
 
@@ -657,6 +671,7 @@ public static partial class Graphics
 	/// <param name="clearStencil">Whether to clear the stencil buffer.</param>
 	public static void Clear( Color color, bool clearColor = true, bool clearDepth = true, bool clearStencil = true )
 	{
+		ThreadSafe.AssertIsMainThread();
 		Backend.Clear( color, clearColor, clearDepth, clearStencil );
 	}
 
@@ -678,7 +693,7 @@ public static partial class Graphics
 	[Obsolete( "Use CameraComponent.RenderToTexture" )]
 	public static bool RenderToTexture( SceneCamera camera, Texture target )
 	{
-		if ( camera is null || target is null || !target.IsValid ) return false;
+		if ( camera is null || !target.IsValid() ) return false;
 
 		if ( Game.ActiveScene is { } scene )
 		{
@@ -698,6 +713,7 @@ public static partial class Graphics
 	/// </summary>
 	public static void CopyTexture( Texture srcTexture, Texture dstTexture )
 	{
+		ThreadSafe.AssertIsMainThread();
 		if ( srcTexture == null ) throw new ArgumentNullException( nameof( srcTexture ) );
 		if ( dstTexture == null ) throw new ArgumentNullException( nameof( dstTexture ) );
 		if ( srcTexture.ImageFormat != dstTexture.ImageFormat ) throw new ArgumentException( "Source and destination texture format must match!" );
@@ -732,6 +748,7 @@ public static partial class Graphics
 	/// </summary>
 	public static void CopyTexture( Texture srcTexture, Texture dstTexture, int srcMipSlice = 0, int srcArraySlice = 0, int dstMipSlice = 0, int dstArraySlice = 0 )
 	{
+		ThreadSafe.AssertIsMainThread();
 		if ( srcTexture == null ) throw new ArgumentNullException( nameof( srcTexture ) );
 		if ( dstTexture == null ) throw new ArgumentNullException( nameof( dstTexture ) );
 

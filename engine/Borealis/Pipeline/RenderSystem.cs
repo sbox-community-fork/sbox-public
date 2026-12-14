@@ -226,7 +226,7 @@ public sealed partial class RenderSystem : IDisposable
 	void GiveStencil( RenderFrame skyFrame )
 	{
 		if ( Device is not { KnowsStencilUse: true } ) return;
-		if ( !stencil && (overlayPrepass?.IsNeeded( frame ) == true || meshes.WantsStencil( mainPass ) || (skyFrame is not null && skybox.meshes.WantsStencil( skyFrame.MainPass ))) ) stencil = true;
+		if ( !stencil && (overlayPrepass?.IsNeeded( frame ) == true || meshes.WantsStencil( mainPass ) || frame.Stages is { NeedsStencil: true } || (skyFrame is not null && skybox.meshes.WantsStencil( skyFrame.MainPass ))) ) stencil = true;
 		if ( !stencil || frame.Output.Target is not { } target || target.Depth?.Format.HasStencil() != false ) return;
 
 		// A flipped view draws with the view's depth through a target of its own
@@ -298,8 +298,10 @@ public sealed partial class RenderSystem : IDisposable
 		flipTarget = null;
 
 		var device = Device;
-		flipColor = device.CreateTexture( TextureDesc.Target( size.x, size.y, format, samples ), "Borealis flipped output" );
-		if ( samples > 1 ) flipResolved = device.CreateTexture( TextureDesc.Target( size.x, size.y, format ), "Borealis flipped output resolved" );
+		// Multisampled HDR colour is sampled by its weighted resolve, which writes the resolved colour by compute (GpuContext.Resolve)
+		var weighted = samples > 1 && format.IsHdrColor();
+		flipColor = device.CreateTexture( TextureDesc.Target( size.x, size.y, format, samples ) with { SampledMultisampled = weighted }, "Borealis flipped output" );
+		if ( samples > 1 ) flipResolved = device.CreateTexture( TextureDesc.Target( size.x, size.y, format ) with { Storage = weighted }, "Borealis flipped output resolved" );
 		return flipColor;
 	}
 
@@ -668,7 +670,7 @@ public sealed partial class RenderSystem : IDisposable
 			// The cache mustn't claim maps that were never drawn
 			shadows.Abandon();
 			EndFrame( skyFrame );
-			afterSubmit.Clear();
+			ClearAfterSubmit();
 		}
 	}
 

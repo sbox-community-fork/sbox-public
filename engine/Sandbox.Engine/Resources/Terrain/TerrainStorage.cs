@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Nodes;
 
 namespace Sandbox;
 
@@ -121,7 +122,7 @@ public record struct CompactTerrainMaterial
 [AssetType( Name = "Terrain", Extension = "terrain", Category = "World" )]
 public partial class TerrainStorage : GameResource
 {
-	[JsonInclude, JsonPropertyName( "Maps" )] private TerrainMapBlob Maps { get; set; } = new();
+	[JsonInclude, JsonPropertyName( "Maps" )] private TerrainMapBlob Maps { get; set; }
 
 	/// <summary>
 	/// Bumped whenever the maps change. The editor writes a terrain only when this moved.
@@ -132,7 +133,36 @@ public partial class TerrainStorage : GameResource
 	/// <summary>
 	/// Records a change made in place, which the setters below don't see.
 	/// </summary>
-	public void MapsChanged() => MapsRevision++;
+	public void MapsChanged()
+	{
+		MapsRevision++;
+		MapsContentId = Guid.Empty;
+	}
+
+	// The terrain file already identifies its map contents. Reuse that identity to reject stale collision.
+	internal Guid MapsContentId { get; private set; }
+
+	protected override void OnJsonDeserialize( JsonObject node ) => ReadMapsContentId( node, reloading: true );
+	protected override void OnJsonSerialize( JsonObject node ) => ReadMapsContentId( node );
+
+	internal override void WriteJsonReference( Utf8JsonWriter writer )
+	{
+		base.WriteJsonReference( writer );
+		if ( BlobDataSerializer.IsActive && EmbeddedResource is { ResourceCompiler: "embed", Data: { } data } )
+			ReadMapsContentId( data );
+	}
+
+	void ReadMapsContentId( JsonObject node, bool reloading = false )
+	{
+		if ( !reloading && Maps?.MissingId is not null )
+			return;
+
+		var contentId = node["Maps"] is JsonObject maps && Guid.TryParse( (string)maps["$blob"], out var id ) ? id : Guid.Empty;
+		if ( MapsContentId != contentId && (reloading || MapsContentId != Guid.Empty) )
+			MapsRevision++;
+
+		MapsContentId = contentId;
+	}
 
 	[JsonIgnore, Hide]
 	public ushort[] HeightMap
@@ -218,14 +248,38 @@ public partial class TerrainStorage : GameResource
 
 	protected override void PostLoad()
 	{
-		if ( Maps.HeightMapLength == 0 || Maps.SplatMapLength == 0 )
-		{
-			SetResolution( Resolution > 0 ? Resolution : 512 );
-		}
+		if ( Maps is { HeightMapLength: > 0, SplatMapLength: > 0 } )
+			return;
+
+		var missing = Maps is null ? MapsContentId : Guid.Empty;
+		SetResolution( Resolution > 0 ? Resolution : 512 );
+
+		if ( missing == Guid.Empty )
+			return;
+
+		Maps.MissingId = missing;
+		InvalidateLoadHash();
+		Log.Warning( $"Missing terrain maps {missing} for '{ResourcePath}'. Using empty maps." );
 	}
 
+	protected override void PostReload() => PostLoad();
+
+	internal override bool SaveToDisk( string filename, string jsonString )
+	{
+		if ( Maps?.MissingId is not { } missing )
+			return base.SaveToDisk( filename, jsonString );
+
+		BinaryData = null;
+		Log.Warning( $"Can't save '{filename}' with missing terrain maps {missing}. Restore the terrain data or reset the maps first." );
+		return false;
+	}
+
+	/// <summary>
+	/// Replace both terrain maps with empty maps at the given resolution.
+	/// </summary>
 	public void SetResolution( int resolution )
 	{
+		Maps = new();
 		Resolution = resolution;
 
 		HeightMap = new ushort[Resolution * Resolution];
@@ -242,6 +296,9 @@ public partial class TerrainStorage : GameResource
 	/// </summary>
 	private class TerrainMapBlob : BlobData
 	{
+		// Only the fallback maps carry this. Reloading real maps or resetting them allows saves again.
+		internal Guid? MissingId { get; set; }
+
 		public override int Version => 1;
 
 		// Every terrain asset loads at startup, but only the ones a scene uses need their maps:
@@ -263,6 +320,16 @@ public partial class TerrainStorage : GameResource
 		{
 			get { EnsureLoaded(); return _splatMap; }
 			set { EnsureLoaded(); _splatMap = value; }
+		}
+
+		// Compressing the maps is most of a join snapshot with a big terrain, hashing them a small part of that. Edits in
+		// place change the hash whether or not they're reported.
+		private protected override bool HashesContent => true;
+
+		private protected override ulong HashContent()
+		{
+			var heights = Sandbox.Hashing.XxHash3.HashToUInt64( MemoryMarshal.AsBytes( _heightMap.AsSpan() ) );
+			return Sandbox.Hashing.XxHash3.HashToUInt64( MemoryMarshal.AsBytes( _splatMap.AsSpan() ), (long)heights );
 		}
 
 		/// <summary>Element counts, without loading the maps.</summary>

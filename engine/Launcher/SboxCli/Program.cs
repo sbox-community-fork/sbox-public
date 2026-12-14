@@ -86,6 +86,7 @@ internal static class Program
 
 			using var lifetime = new CancellationTokenSource();
 			Console.CancelKeyPress += ( _, e ) => { e.Cancel = true; lifetime.Cancel(); };
+			using var termination = WatchTermination( lifetime );
 
 			if ( options.CallTool is not null )
 				return await Call( options, lifetime.Token );
@@ -102,7 +103,7 @@ internal static class Program
 			}
 			finally
 			{
-				// In particular, wait for Connect's finally to dispose its owned process job.
+				// In particular, wait for Connect's finally to kill its owned process.
 				try { await connection; } catch ( OperationCanceledException ) when ( lifetime.IsCancellationRequested ) { }
 			}
 
@@ -132,7 +133,7 @@ internal static class Program
 
 	static async Task Connect( Options options, ChannelReader<string> messages, CancellationToken cancellation )
 	{
-		OwnedProcess owned = null;
+		Process owned = null;
 		Process process = null;
 		NamedPipeClientStream pipe = null;
 
@@ -158,8 +159,8 @@ internal static class Program
 				string[] arguments = options.Mode == "--project"
 					? ["-mcp", "-project", options.Target]
 					: ["-mcp", "+game", options.Target];
-				owned = new OwnedProcess( executable, options.EngineDirectory, arguments );
-				process = owned.Process;
+				owned = OwnedProcess.Start( executable, options.EngineDirectory, arguments );
+				process = owned;
 			}
 
 			Console.Error.WriteLine( $"sbox-cli: connecting to PID {process.Id} ({(owned is null ? "attached" : "owned")})." );
@@ -171,7 +172,7 @@ internal static class Program
 		{
 			if ( owned is not null )
 			{
-				// Best effort graceful quit, followed by the job's unconditional process-tree cleanup.
+				// Best effort graceful quit, followed by an unconditional process-tree kill.
 				try
 				{
 					using var shutdown = new CancellationTokenSource( TimeSpan.FromSeconds( 2 ) );
@@ -183,8 +184,12 @@ internal static class Program
 				}
 				catch ( Exception ) { }
 
+				try
+				{
+					owned.Kill( entireProcessTree: true );
+				}
+				catch ( Exception ) { }
 			}
-			owned?.Dispose();
 			process?.Dispose();
 			pipe?.Dispose();
 		}
@@ -482,5 +487,30 @@ internal static class Program
 	{
 		try { return JsonNode.Parse( line )?["id"]?.ToJsonString(); }
 		catch ( Exception ) { return null; }
+	}
+
+	/// <summary>
+	/// SIGTERM has no managed event like CancelKeyPress, so register one that runs the same
+	/// graceful shutdown. No-op on Windows. The caller disposes it with the application lifetime.
+	/// </summary>
+	static IDisposable WatchTermination( CancellationTokenSource lifetime )
+	{
+		if ( OperatingSystem.IsWindows() )
+			return NullDisposable.Instance;
+
+		return PosixSignalRegistration.Create( PosixSignal.SIGTERM, context =>
+		{
+			context.Cancel = true;
+
+			try { lifetime.Cancel(); }
+			catch ( ObjectDisposedException ) { }
+		} );
+	}
+
+	sealed class NullDisposable : IDisposable
+	{
+		internal static readonly NullDisposable Instance = new();
+
+		public void Dispose() { }
 	}
 }

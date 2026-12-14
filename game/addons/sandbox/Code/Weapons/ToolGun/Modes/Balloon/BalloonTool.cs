@@ -117,6 +117,9 @@ public sealed class BalloonTool : EntityPlacementTool<BalloonEntity>
 		var input = withRope ? ToolInput.Primary : ToolInput.Secondary;
 		if ( !ShouldPlace( point, forceNew, input, existing => UpdateBalloon( existing, spawnTint ) ) ) return;
 
+		var player = Player;
+		if ( player?.Undo is not { } undoStack ) return;
+
 		var go = thrusterPrefab.GetScene().Clone( global::Transform.Zero, startEnabled: false );
 		go.Tags.Add( "removable" );
 		go.WorldTransform = Rigid && withRope ? tx.WithPosition( tx.Position + Vector3.Up * Length ) : tx;
@@ -142,7 +145,6 @@ public sealed class BalloonTool : EntityPlacementTool<BalloonEntity>
 			var lineRenderer = go.AddComponent<LineRenderer>();
 			lineRenderer.Points = [go, anchor];
 			lineRenderer.Width = ropeWidth;
-			lineRenderer.SplineInterpolation = 0;
 			lineRenderer.Color = Color.White;
 			lineRenderer.Lighting = true;
 			lineRenderer.CastShadows = true;
@@ -150,22 +152,24 @@ public sealed class BalloonTool : EntityPlacementTool<BalloonEntity>
 			lineRenderer.Face = SceneLineObject.FaceMode.Cylinder;
 
 			SetRopeSettings( go, joint, lineRenderer );
+			SetOwner( anchor );
 			anchor.NetworkSpawn( true, null );
 		}
 
 		ApplyPhysicsProperties( go );
 
+		SetOwner( go );
 		go.NetworkSpawn( true, null );
 
 		ApplyBalloonSettings( go, spawnTint );
 
 		Track( go );
 
-		var undo = Player.Undo.Create();
+		var undo = undoStack.Create();
 		undo.Name = "#tool.name.balloon";
 		undo.Add( go );
 
-		Player.PlayerData?.AddStat( "tool.balloon.place" );
+		player.PlayerData?.AddStat( "tool.balloon.place" );
 
 		FirePostToolAction( input );
 	}
@@ -212,6 +216,9 @@ public sealed class BalloonTool : EntityPlacementTool<BalloonEntity>
 			line.Enabled = true;
 			return;
 		}
+
+		// Curve the drawn rope between its simulated points, so it bends instead of kinking
+		line.SplineInterpolation = 4;
 
 		rope ??= go.AddComponent<VerletRope>();
 		rope.Attachment = joint.Body;

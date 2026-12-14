@@ -652,6 +652,7 @@ public static partial class SandboxSystemExtensions
 		if ( t == typeof( string ) ) { Value = str; return true; }
 		if ( t == typeof( ulong ) ) { Value = str.ToULong(); return true; }
 		if ( t == typeof( long ) ) { Value = str.ToLong(); return true; }
+		if ( t == typeof( Guid ) ) { Value = Guid.TryParse( str, out var guid ) ? guid : Guid.Empty; return true; }
 		if ( t == typeof( Vector2 ) ) { Value = Vector2.Parse( str ); return true; }
 		if ( t == typeof( Vector2Int ) ) { Value = Vector2Int.Parse( str ); return true; }
 		if ( t == typeof( Vector3 ) ) { Value = Vector3.Parse( str ); return true; }
@@ -753,11 +754,16 @@ public static partial class SandboxSystemExtensions
 	/// </summary>
 	internal static unsafe uint MurmurHash2( this string str, bool lowercase = false, uint seed = 0x31415926 ) // 
 	{
+		// Match tier0's MurmurHash2LowerCase on UTF-8 bytes. Only ASCII letters fold.
+		byte[] bytes = Encoding.UTF8.GetBytes( str );
 		if ( lowercase )
-			str = str.ToLowerInvariant();
-
-		// Convert the string to an ASCII byte array
-		byte[] bytes = Encoding.ASCII.GetBytes( str );
+		{
+			for ( int i = 0; i < bytes.Length; i++ )
+			{
+				if ( bytes[i] is >= (byte)'A' and <= (byte)'Z' )
+					bytes[i] |= 0x20;
+			}
+		}
 		uint len = (uint)bytes.Length;
 		const uint m = 0x5bd1e995;
 		const int r = 24;

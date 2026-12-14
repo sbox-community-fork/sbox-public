@@ -34,7 +34,7 @@
         {
             @* The map browser - pick one and the game loads again on it *@
             <div class="pages">
-                <MapsPage class="navigator-body" Selected=@LaunchArguments.Map OnPicked=@ChangeMap Back=@( () => { page = null; } ) />
+                <MapsPage class="navigator-body" Selected=@MenuUtility.CurrentMap OnPicked=@ChangeMap Back=@( () => { page = null; } ) />
             </div>
         }
         else if ( Paused )
@@ -87,7 +87,7 @@
     /// <summary>
     /// Paused, the game that's loaded - otherwise the platform's
     /// </summary>
-    static Package Shown => PlatformMenu.Current ?? MenuUtility.GamePackage;
+    Package Shown => Paused ? MenuUtility.GamePackage : PlatformMenu.Current;
 
     /// <summary>
     /// Paused, the loaded game's name - otherwise the platform's (<see cref="PlatformMenu.Title"/>)
@@ -97,7 +97,7 @@
     /// <summary>
     /// In a networked game that doesn't hide its player list - as the old pause menu has it (PauseHome)
     /// </summary>
-    static bool ShowPlayers => MenuProject.Modals.PlayerList.IsMocking || (Networking.IsActive && (Shown?.Info.ShowsPlayerList ?? true));
+    bool ShowPlayers => MenuProject.Modals.PlayerList.IsMocking || (Networking.IsActive && (Shown?.Info.ShowsPlayerList ?? true));
 
     FrontPages Pages;
 
@@ -188,16 +188,14 @@
     public bool OffHome => (Paused && page is not null) || (Pages.IsValid() && Pages.OffHome);
 
     /// <summary>
-    /// The game that's loaded, loaded again on <paramref name="map"/> - whoever's in it comes along
+    /// Change map to <paramref name="map"/> and resume playing
     /// </summary>
     void ChangeMap( string map )
     {
         if ( string.IsNullOrEmpty( map ) || !CanChangeMap ) return;
-
-        LaunchArguments.Map = map;
-        Game.Load( MenuUtility.GamePackage.FullIdent, true );
-
+        
         Resume();
+        MenuUtility.ChangeMap( map );
     }
 
     void Resume() => OnResume?.Invoke();

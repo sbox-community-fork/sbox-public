@@ -14,6 +14,7 @@ public partial class Texture
 	[Pure]
 	public Color32[] GetPixels( int mip = 0 )
 	{
+		ThreadSafe.AssertIsMainThread();
 		mip = Math.Clamp( mip, 0, Mips - 1 );
 		var size = ReadSize( mip );
 
@@ -43,6 +44,7 @@ public partial class Texture
 	/// </summary>
 	public unsafe Bitmap GetBitmap( int mip = 0 )
 	{
+		ThreadSafe.AssertIsMainThread();
 		if ( !IsValid ) throw new ObjectDisposedException( nameof( Texture ) );
 		mip = Math.Clamp( mip, 0, Mips - 1 );
 
@@ -55,10 +57,7 @@ public partial class Texture
 
 		if ( targetMemoryRequired <= 0 )
 		{
-			//
-			// If desc.m_nWidth and height are 0, this is probably the rendersystemempty, which is obviously a disaster
-			//
-
+			// A size of 0 means there's no GPU device to read the pixels back from
 			throw new System.Exception( $"targetMemoryRequired <= 0 ({width}x{height}x{depth} {outputFormat}): reading a texture's pixels needs a GPU device" );
 		}
 
@@ -70,7 +69,10 @@ public partial class Texture
 				throw new InvalidOperationException( $"Buffer isn't big enough {bitmap.ByteCount} != {targetMemoryRequired}" );
 
 			bool premultiplied = Flags.HasFlag( TextureFlags.PremultipliedAlpha );
-			if ( premultiplied ) scratch = ArrayPool<byte>.Shared.Rent( bitmap.ByteCount );
+			if ( premultiplied )
+			{
+				scratch = RentCleared( bitmap.ByteCount );
+			}
 			var data = scratch is null ? bitmap.GetBuffer() : scratch.AsSpan( 0, bitmap.ByteCount );
 			fixed ( byte* pData = data )
 			{
@@ -161,6 +163,15 @@ public partial class Texture
 			throw new ArgumentOutOfRangeException( nameof( mip ) );
 	}
 
+	// Block-compressed sizes count blocks while the copy writes texels, so the size check would let it run past the destination
+	private static bool HasTexelSize( ImageFormat format ) => GetImageFormatSize( format, 4, 4 ) == 16 * GetImageFormatSize( format, 1, 1 );
+
+	private static void ThrowIfNoTexelSize( ImageFormat format )
+	{
+		if ( !HasTexelSize( format ) )
+			throw new ArgumentException( $"Can't read pixels as block-compressed format {format}", "dstFormat" );
+	}
+
 	private static int GetImageFormatSize( ImageFormat format, int width, int height )
 	{
 		if ( width <= 0 || height <= 0 ) throw new ArgumentException( "Width and height must be positive" );
@@ -183,6 +194,7 @@ public partial class Texture
 	public unsafe void GetPixels<T>( (int X, int Y, int Width, int Height) srcRect, int slice, int mip, Span<T> dstData, ImageFormat dstFormat, (int X, int Y) dstSize = default )
 		where T : unmanaged
 	{
+		ThreadSafe.AssertIsMainThread();
 		var pixelSize = Unsafe.SizeOf<T>();
 
 		if ( dstSize.X < 0 || dstSize.Y < 0 )
@@ -206,6 +218,8 @@ public partial class Texture
 
 		if ( dstSize.X > srcRect.Width || dstSize.Y > srcRect.Height )
 			throw new ArgumentException( $"{nameof( dstSize )} can't be larger than {nameof( srcRect )}" );
+
+		ThrowIfNoTexelSize( dstFormat );
 
 		var dstStrideBytes = GetImageFormatSize( dstFormat, dstSize.X, 1 );
 		if ( dstStrideBytes <= 0 )
@@ -254,6 +268,7 @@ public partial class Texture
 	public unsafe void GetPixels<T>( (int X, int Y, int Width, int Height) srcRect, int slice, int mip, Span<T> dstData, ImageFormat dstFormat, (int X, int Y, int W, int H) dstRect, int dstStride )
 		where T : unmanaged
 	{
+		ThreadSafe.AssertIsMainThread();
 		var pixelByteSize = Unsafe.SizeOf<T>();
 
 		if ( dstRect.X < 0 || dstRect.Y < 0 || dstRect.W < 0 || dstRect.H < 0 )
@@ -280,6 +295,8 @@ public partial class Texture
 
 		if ( !SandboxedUnsafe.IsAcceptablePod<T>() )
 			throw new ArgumentException( $"{nameof( T )} must be a POD type" );
+
+		ThrowIfNoTexelSize( dstFormat );
 
 		long formatSize = GetImageFormatSize( dstFormat );
 		long strideBytes = (long)dstStride * pixelByteSize;
@@ -318,8 +335,9 @@ public partial class Texture
 	/// <param name="dstFormat">Pixel format to use when writing to <paramref name="dstData"/>. We only support some common formats for now.</param>
 	/// <param name="dstSize">Dimensions of destination pixel array. Matches <paramref name="srcBox"/> by default.</param>
 	[Pure]
-	public void GetPixels3D<T>( (int X, int Y, int Z, int Width, int Height, int Depth) srcBox, int mip, Span<T> dstData, ImageFormat dstFormat, (int X, int Y, int Z) dstSize = default ) where T : unmanaged
+	public unsafe void GetPixels3D<T>( (int X, int Y, int Z, int Width, int Height, int Depth) srcBox, int mip, Span<T> dstData, ImageFormat dstFormat, (int X, int Y, int Z) dstSize = default ) where T : unmanaged
 	{
+		ThreadSafe.AssertIsMainThread();
 		if ( dstSize.X < 0 || dstSize.Y < 0 || dstSize.Z < 0 )
 			throw new ArgumentException( $"{nameof( dstSize )} can't be negative" );
 
@@ -341,21 +359,25 @@ public partial class Texture
 			throw new ArgumentException( $"{nameof( srcBox )} out of range" );
 		}
 
+		if ( dstSize.X > srcBox.Width || dstSize.Y > srcBox.Height )
+			throw new ArgumentException( $"{nameof( dstSize )} can't be larger than {nameof( srcBox )}" );
+
 		if ( !SandboxedUnsafe.IsAcceptablePod<T>() )
 			throw new ArgumentException( $"{nameof( T )} must be a POD type" );
+
+		ThrowIfNoTexelSize( dstFormat );
 
 		var sliceSize = GetImageFormatSize( dstFormat, dstSize.X, dstSize.Y );
 		if ( sliceSize <= 0 )
 			throw new ArgumentException( $"{nameof( dstSize )} invalid" );
-		var sliceStride = sliceSize / Unsafe.SizeOf<T>();
 
-		for ( var z = 0; z < srcBox.Depth; ++z )
+		if ( (long)sliceSize * srcBox.Depth > (long)dstData.Length * Unsafe.SizeOf<T>() )
+			throw new ArgumentException( "Output size exceeds destination array size", nameof( dstData ) );
+
+		fixed ( T* dataPtr = dstData )
 		{
-			GetPixels(
-				(srcBox.X, srcBox.Y, srcBox.Width, srcBox.Height),
-				srcBox.Z + z, mip,
-				dstData.Slice( z * sliceStride, sliceStride ),
-				dstFormat, (dstSize.X, dstSize.Y) );
+			if ( !RenderBackend.Default.ReadPixels3D( this, srcBox, mip, (dstSize.X, dstSize.Y), (IntPtr)dataPtr, dstFormat ) )
+				throw new Exception( "Unable to read texture pixels" );
 		}
 	}
 
@@ -365,6 +387,7 @@ public partial class Texture
 	[Pure]
 	public unsafe Color32 GetPixel( float x, float y, int mip = 0 )
 	{
+		ThreadSafe.AssertIsMainThread();
 		x = x.FloorToInt();
 		y = y.FloorToInt();
 
@@ -396,6 +419,7 @@ public partial class Texture
 	[Pure]
 	public unsafe Color32 GetPixel3D( float x, float y, float z, int mip = 0 )
 	{
+		ThreadSafe.AssertIsMainThread();
 		x = x.FloorToInt();
 		y = y.FloorToInt();
 		z = z.FloorToInt();
@@ -434,6 +458,7 @@ public partial class Texture
 	/// </remarks>
 	public void GetPixelsAsync( Action<ReadOnlySpan<Color32>> callback, int mip = 0 )
 	{
+		ThreadSafe.AssertIsMainThread();
 		mip = Math.Clamp( mip, 0, Mips - 1 );
 		var (width, height) = ReadSize( mip );
 
@@ -467,6 +492,7 @@ public partial class Texture
 	/// </remarks>
 	public void GetPixelsAsync<T>( Action<ReadOnlySpan<T>> callback, ImageFormat dstFormat = ImageFormat.Default, (int X, int Y, int Width, int Height) srcRect = default, int slice = 0, int mip = 0 ) where T : unmanaged
 	{
+		ThreadSafe.AssertIsMainThread();
 		ThrowIfMipOutOfRange( mip );
 
 		if ( srcRect.X < 0 || srcRect.Y < 0 ||
@@ -483,13 +509,14 @@ public partial class Texture
 			throw new ArgumentException( $"{nameof( T )} must be a POD type" );
 
 		if ( dstFormat == ImageFormat.Default ) dstFormat = ImageFormat;
+		if ( dstFormat != ImageFormat ) ThrowIfNoTexelSize( dstFormat );
 
 		AsyncGPUReadback.ReadTextureAsync( this, ( readData, readFormat, readMip, readWidth, readHeight, doneWithData ) =>
 		{
 			if ( dstFormat != readFormat )
 			{
 				int dstSize = GetImageFormatSize( dstFormat, readWidth, readHeight );
-				byte[] dstBuffer = ArrayPool<byte>.Shared.Rent( dstSize );
+				byte[] dstBuffer = RentCleared( dstSize );
 				try
 				{
 					ConvertImageDataTo( readData, readFormat, dstBuffer.AsSpan(), dstFormat, readWidth, readHeight );
@@ -526,6 +553,7 @@ public partial class Texture
 	/// </remarks>
 	public void GetPixelsAsync3D<T>( Action<ReadOnlySpan<T>> callback, ImageFormat dstFormat = ImageFormat.Default, (int X, int Y, int Z, int Width, int Height, int Depth) srcBox = default, int mip = 0 ) where T : unmanaged
 	{
+		ThreadSafe.AssertIsMainThread();
 		// Default to full texture if not specified
 		if ( srcBox.Depth == 0 )
 			srcBox.Depth = Depth;
@@ -545,6 +573,7 @@ public partial class Texture
 			throw new ArgumentException( $"{nameof( T )} must be a POD type" );
 
 		if ( dstFormat == ImageFormat.Default ) dstFormat = ImageFormat;
+		if ( dstFormat != ImageFormat ) ThrowIfNoTexelSize( dstFormat );
 
 		var sliceSize = GetImageFormatSize( dstFormat, srcBox.Width, srcBox.Height );
 		if ( sliceSize <= 0 )
@@ -553,7 +582,7 @@ public partial class Texture
 		var totalBytes = checked(sliceSize * srcBox.Depth);
 
 		// Create final buffer to hold all slices
-		byte[] resultBuffer = ArrayPool<byte>.Shared.Rent( totalBytes );
+		byte[] resultBuffer = RentCleared( totalBytes );
 
 		var completedSlices = 0;
 		// Process each slice asynchronously
@@ -607,6 +636,7 @@ public partial class Texture
 	/// </remarks>
 	public void GetBitmapAsync( Action<Bitmap> callback, int mip = 0 )
 	{
+		ThreadSafe.AssertIsMainThread();
 		mip = Math.Clamp( mip, 0, Mips - 1 );
 
 		bool floatingPoint = ImageFormat == ImageFormat.RGBA16161616F;
@@ -622,7 +652,7 @@ public partial class Texture
 			{
 				if ( dstFormat != readFormat )
 				{
-					converted = ArrayPool<byte>.Shared.Rent( bitmap.ByteCount );
+					converted = RentCleared( bitmap.ByteCount );
 					var pixels = converted.AsSpan( 0, bitmap.ByteCount );
 					ConvertImageDataTo( readData, readFormat, pixels, dstFormat, width, height );
 					bitmap.SetPixelData( pixels, premultiplied );
@@ -656,6 +686,14 @@ public partial class Texture
 	/// <summary>
 	/// Converts image data from one format to another and writes to an existing buffer.
 	/// </summary>
+	// The process-wide pool hands back old data, and any part a readback doesn't fill reaches game code
+	internal static byte[] RentCleared( int size )
+	{
+		var buffer = ArrayPool<byte>.Shared.Rent( size );
+		buffer.AsSpan( 0, size ).Clear();
+		return buffer;
+	}
+
 	internal static unsafe void ConvertImageDataTo(
 		ReadOnlySpan<byte> srcData,
 		ImageFormat srcFormat,
@@ -670,7 +708,8 @@ public partial class Texture
 		fixed ( byte* srcPtr = srcData )
 		fixed ( byte* dstPtr = dstBuffer )
 		{
-			if ( !ImageLoader.ConvertImageFormat(
+			// The conversion writes rows of texels, which a block-compressed destination doesn't have
+			if ( !HasTexelSize( dstFormat ) || !ImageLoader.ConvertImageFormat(
 				(IntPtr)srcPtr, srcFormat,
 				(IntPtr)dstPtr, dstFormat,
 				width, height,

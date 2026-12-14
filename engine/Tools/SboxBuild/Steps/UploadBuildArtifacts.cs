@@ -30,6 +30,12 @@ internal class UploadBuildArtifacts
 		"bin/linuxsteamrt64/**",
 		"bin/osxarm64/**",
 		"bin/managed/**",
+		// Windows's .NET runtime. Linux's is in bin/dotnet-linuxsteamrt64 on the ship runner and isn't packaged: the zip is run
+		// and published on Windows (steam_branch.yml pushes the win64 and content depots from it, the public sync takes bin/<platform>
+		// and the assets), and the Linux launchers in it, which look for .NET in bin/dotnet alone, don't start from it
+		"bin/dotnet/**",
+		"bin/precompile/*.dll",
+		"bin/precompile/*.sha256",
 		"bin/assettypes.txt",
 		"bin/enginetools.txt",
 		"addons/**",
@@ -61,8 +67,6 @@ internal class UploadBuildArtifacts
 		"**/*.ma",
 		"**/*.max",
 		"**/*.lxo",
-		"**/*.vmdl",
-		"**/*.vmat",
 
 		// Code objects / project files / intermediates
 		"**/obj/**",
@@ -159,8 +163,9 @@ internal class UploadBuildArtifacts
 	// build's files, so anything stripped above stays stripped here.
 	private static readonly string[] CompilerIncludeGlobs =
 	{
-		// PackageBuild compiles against bin/managed, ShaderCompiler runs from it
+		// PackageBuild compiles against bin/managed, ShaderCompiler runs from it, both on the .NET runtime beside it
 		"bin/managed/**",
+		"bin/dotnet/**",
 
 		// ShaderCompiler boots the engine with the resource compiler, which needs these
 		"bin/assettypes.txt",
@@ -171,7 +176,7 @@ internal class UploadBuildArtifacts
 		"bin/win64/materialsystem2.dll",
 		"bin/win64/meshsystem.dll",
 		"bin/win64/modeldoc_utils.dll",
-		"bin/win64/rendersystemempty.dll",
+		"bin/win64/openxr_loader.dll",
 		"bin/win64/resourcecompiler.dll",
 		"bin/win64/schemasystem.dll",
 		"bin/win64/SDL3.dll",
@@ -301,6 +306,14 @@ internal class UploadBuildArtifacts
 		{
 			// Entry paths stay relative to the repo root so extracting yields a game/ folder.
 			var entry = ToForwardSlash( Path.GetRelativePath( repoRoot, absolutePath ) );
+			var extension = Path.GetExtension( absolutePath );
+
+			// Project templates need their source files. Shipped models and materials use compiled assets.
+			if ( !entry.StartsWith( "game/templates/", StringComparison.OrdinalIgnoreCase ) &&
+				(extension.Equals( ".vmdl", StringComparison.OrdinalIgnoreCase ) ||
+				extension.Equals( ".vmat", StringComparison.OrdinalIgnoreCase )) )
+				continue;
+
 			files.Add( (entry, absolutePath) );
 		}
 

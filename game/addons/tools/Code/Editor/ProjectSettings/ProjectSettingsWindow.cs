@@ -182,6 +182,7 @@ internal sealed class ProjectSettingsWindow : Window
 		{
 			AddCategoryToList( typeof( PublishingCategory ), "Project" );
 			AddCategoryToList( typeof( GameCategory ), "Project" );
+			AddCategoryToList( typeof( GameSettingsCategory ), "Project" );
 			AddCategoryToList( typeof( AddonsCategory ), "Project" );
 			AddCategoryToList( typeof( StandaloneCategory ), "Project" );
 			AddCategoryToList( typeof( SystemsPage ), "Systems" );
@@ -202,10 +203,6 @@ internal sealed class ProjectSettingsWindow : Window
 		else if ( project.Config.Type == "map" )
 		{
 			AddCategoryToList( typeof( ReferencesCategory ), "Project" );
-		}
-		else if ( project.Config.Type == "library" )
-		{
-			AddCategoryToList( typeof( CompilerCategory ), "Compiler" );
 		}
 		else if ( project.Config.Type == "tool" )
 		{
@@ -566,7 +563,16 @@ internal sealed class ProjectSettingsWindow : Window
 		internal static IEnumerable<TreeChildNode> GetTreeChildren( Type categoryType )
 		{
 			var instance = EditorTypeLibrary.GetType( categoryType )?.Create<Category>();
-			return instance?.GetTreeChildren();
+
+			// These temporary widgets never get OnInit and must not receive editor events.
+			try
+			{
+				return instance?.GetTreeChildren()?.ToArray();
+			}
+			finally
+			{
+				instance?.Destroy();
+			}
 		}
 
 		/// <summary>

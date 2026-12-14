@@ -7,9 +7,9 @@ namespace Sandbox.Mounting;
 [Expose]
 public static partial class Directory
 {
-	static readonly ProfileScope registerScope = new( "mount.register_sources" );
-	static readonly ProfileScope enrollMenuScope = new( "mount.enroll_menu_types" );
-	static readonly ProfileScope enrollGameScope = new( "mount.enroll_game_types" );
+	static readonly ProfileScope loadAssemblyScope = new( "Mounting.Directory.LoadAssembly" );
+	static readonly ProfileScope enrollMenuScope = new( "Menu.TypeLibrary.AddAssembly" );
+	static readonly ProfileScope enrollGameScope = new( "Game.TypeLibrary.AddAssembly" );
 
 	static MountHost _system;
 
@@ -27,6 +27,8 @@ public static partial class Directory
 
 	internal static void LoadSources( bool loadMounts = true )
 	{
+		using var timing = ProfileScope.Open( "Mounting.Directory.LoadSources" );
+
 		// Create system first.
 		var config = new Configuration();
 		config.SteamIntegration = new SteamIntegration();
@@ -44,8 +46,7 @@ public static partial class Directory
 
 		LoadAddons();
 
-		using ( ProfileScope.Open( "mount.load_assemblies" ) )
-			LoadAssemblies();
+		LoadAssemblies();
 	}
 
 	//
@@ -127,7 +128,23 @@ public static partial class Directory
 			return;
 		}
 
-		LoadAssembly( Assembly.Load( result.AssemblyData ), project.FileSystem );
+		LoadAssembly( LoadProjectAssembly( project.Compiler, result.AssemblyData ), project.FileSystem );
+	}
+
+	/// <summary>
+	/// Loads the mount projects compiled here, each into a context of its own. Mounts are never unloaded.
+	/// </summary>
+	static readonly Internal.LoadContext _projectContext = new();
+
+	/// <summary>
+	/// Loads a mount project's compiled code as the editor's package loader does: code that went through the access check
+	/// is package code and goes into a sandboxed context, so the runtime treats it as untrusted. A project built without
+	/// the check stays trusted.
+	/// </summary>
+	internal static Assembly LoadProjectAssembly( Compiler compiler, byte[] assemblyData )
+	{
+		var sandboxed = compiler.GetConfiguration().Whitelist;
+		return _projectContext.LoadWithEmbeds( assemblyData, unloadOldVersions: false, sandboxed: sandboxed );
 	}
 
 	/// <summary>
@@ -135,6 +152,8 @@ public static partial class Directory
 	/// </summary>
 	static void LoadAssemblies()
 	{
+		using var timing = ProfileScope.Open( "Mounting.Directory.LoadAssemblies" );
+
 		foreach ( var folder in System.IO.Directory.EnumerateDirectories( "mounts/" ) )
 		{
 			var folderName = System.IO.Path.GetFileName( folder );
@@ -180,6 +199,8 @@ public static partial class Directory
 						continue;
 					}
 
+					// Trusted, like every assembly a local project ships precompiled (ActivePackage.IsUncheckedAssembly):
+					// these come with the game install, built by SboxBuild build-mount
 					LoadAssembly( Assembly.Load( bytes ), fileSystem );
 				}
 				catch ( System.Exception e )
@@ -334,7 +355,7 @@ public static partial class Directory
 	/// </summary>
 	public static BaseGameMount Get( string ident )
 	{
-		return _system.GetSource( ident );
+		return _system?.GetSource( ident );
 	}
 
 	/// <summary>
@@ -343,13 +364,13 @@ public static partial class Directory
 	/// </summary>
 	public static async Task<BaseGameMount> Mount( string ident )
 	{
-		var source = _system.GetSource( ident );
+		var source = Get( ident );
 		if ( source is null ) return null;
 		if ( source.HasFailed ) return null;
 		if ( source.IsInstalled == false ) return source;
 
 		await SetMountState( ident, true );
-		source.EnsureResources();
+		if ( !await source.PrepareAsync() ) return null;
 
 		if ( !source.IsMounted ) return null;
 
@@ -446,6 +467,21 @@ public static partial class Directory
 		}
 	}
 
+	internal static bool ResourceExists( string filename )
+	{
+		if ( !MountUtility.TryParse( filename, out string sourceName ) )
+			return false;
+
+		var source = Get( sourceName );
+		if ( source is null )
+		{
+			Log.Warning( $"Couldn't find source \"{sourceName}\"" );
+			return false;
+		}
+
+		return source.GetByPath( filename ) is not null;
+	}
+
 	internal static bool TryLoad( string filename, out object resource )
 	{
 		resource = default;
@@ -490,6 +526,7 @@ public static partial class Directory
 			return null;
 		}
 
+		if ( !await source.PrepareAsync() ) return null;
 		var entry = source.GetByPath( filename );
 		if ( entry is null )
 		{
@@ -576,6 +613,8 @@ public static partial class Directory
 
 	static void LoadAssembly( Assembly assembly, BaseFileSystem fileSystem )
 	{
+		using var timing = loadAssemblyScope.Start( assembly.GetName().Name );
+
 		try
 		{
 			AddTypeAssembly( assembly );
@@ -588,7 +627,6 @@ public static partial class Directory
 
 		try
 		{
-			using var registration = registerScope.Start( assembly.GetName().Name );
 			AddAssembly( assembly, fileSystem );
 		}
 		catch

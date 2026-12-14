@@ -352,7 +352,8 @@ public sealed unsafe partial class Device
 		var desc = info;
 		desc.Depth = Math.Max( desc.Depth, 1 );
 		desc.Layers = Math.Max( desc.Layers, 1 );
-		desc.Mips = Math.Max( desc.Mips, 1 );
+		var extent = Math.Max( Math.Max( desc.Width, desc.Height ), desc.Dimension == TextureDimension.Texture3D ? desc.Depth : 1 );
+		desc.Mips = Math.Clamp( desc.Mips, 1, System.Numerics.BitOperations.Log2( (uint)extent ) + 1 );
 		desc.Samples = Math.Max( desc.Samples, 1 );
 
 		var format = ResolveFormat( desc.Format );
@@ -474,6 +475,34 @@ public sealed unsafe partial class Device
 	}
 
 	/// <summary>
+	/// Register a 2D, single-layer colour image owned by an external API, with its Vulkan format. Its description must
+	/// match the image. The image can be used as a colour target or for copies, but not sampled or used as storage.
+	/// Layouts are not tracked; callers must provide explicit barriers and obey the owner's synchronisation rules.
+	/// </summary>
+	public TextureHandle AddExternalImage( ulong image, in TextureInfo info, int vkFormat )
+	{
+		if ( image == 0 ) throw new ArgumentException( "The external image must not be null", nameof( image ) );
+		if ( (VkFormat)vkFormat == VkFormat.Undefined ) throw new ArgumentException( "The external image format must not be undefined", nameof( vkFormat ) );
+		ArgumentOutOfRangeException.ThrowIfLessThan( info.Width, 1 );
+		ArgumentOutOfRangeException.ThrowIfLessThan( info.Height, 1 );
+		if ( info.Dimension != TextureDimension.Texture2D || info.Depth != 1 || info.Layers != 1 || info.Mips < 1 || info.Samples < 1 || info.Format.IsDepth() )
+			throw new ArgumentException( "The external image must be a 2D, single-layer colour image", nameof( info ) );
+		if ( (info.Usage & (TextureUsage.Sampled | TextureUsage.Storage | TextureUsage.DepthTarget)) != 0 )
+			throw new ArgumentException( "External images cannot be sampled, used as storage or as depth targets", nameof( info ) );
+		return AddExternalTexture( image, info, (VkFormat)vkFormat );
+	}
+
+	/// <summary>
+	/// Unregister an external image and destroy its attachment views, without destroying the image. The caller must
+	/// ensure the GPU has finished all work using it and its views before calling this method.
+	/// </summary>
+	public void RemoveExternalImage( TextureHandle texture )
+	{
+		if ( !Get( texture ).External ) throw new ArgumentException( "The texture is not an external image", nameof( texture ) );
+		RemoveExternalTexture( texture );
+	}
+
+	/// <summary>
 	/// A swap chain image as a texture: the swap chain owns the image, the device its views.
 	/// </summary>
 	internal TextureHandle AddExternalTexture( ulong image, in TextureInfo info, VkFormat format )
@@ -587,6 +616,7 @@ public sealed unsafe partial class Device
 	internal ulong AttachmentView( TextureHandle texture, int mip, int layer, bool srgb )
 	{
 		ref var record = ref Get( texture );
+		CheckRange( in record, mip, 1, layer, 1 );
 		var key = mip | (layer << 8) | (srgb ? 1 << 24 : 0);
 		// Made with the first: most textures are only sampled
 		var attachments = record.Attachments ?? Interlocked.CompareExchange( ref record.Attachments, new AttachmentViews(), null ) ?? record.Attachments;
@@ -647,8 +677,9 @@ public sealed unsafe partial class Device
 		var format = info.Format == Format.Unknown ? record.Info.Format.Linear().ToVk() : info.Format.ToVk();
 		if ( record.Info.Format.IsDepth() ) format = record.Format;
 
-		var mips = info.MipCount > 0 ? (uint)info.MipCount : (uint)(record.Info.Mips - info.BaseMip);
-		var layers = info.LayerCount > 0 ? (uint)info.LayerCount : (uint)(record.ArrayLayers - info.BaseLayer);
+		var mips = info.MipCount > 0 ? info.MipCount : record.Info.Mips - info.BaseMip;
+		var layers = info.LayerCount > 0 ? info.LayerCount : record.ArrayLayers - info.BaseLayer;
+		CheckRange( in record, info.BaseMip, mips, info.BaseLayer, layers );
 		var aspect = record.Info.Format.IsDepth() ? Bindings.Vk.AspectDepth : Bindings.Vk.AspectColor;
 
 		// An sRGB view of a storage texture mustn't claim storage use
@@ -659,7 +690,27 @@ public sealed unsafe partial class Device
 		}
 
 		storage = (record.Info.Usage & TextureUsage.Storage) != 0 && mips == 1 && usage == 0 && info.Dimension != TextureDimension.TextureCube;
-		return MakeView( record.Image, ViewType( info.Dimension ), format, aspect, (uint)info.BaseMip, mips, (uint)info.BaseLayer, layers, usage );
+		return MakeView( record.Image, ViewType( info.Dimension ), format, aspect, (uint)info.BaseMip, (uint)mips, (uint)info.BaseLayer, (uint)layers, usage );
+	}
+
+	/// <summary>Throw unless a copy of a mip's layers from one texture fits in the other.</summary>
+	public void CheckCopy( TextureHandle source, int sourceMip, int sourceLayer, TextureHandle destination, int destinationMip, int destinationLayer, int layers = 1 )
+	{
+		ref var src = ref Get( source );
+		ref var dst = ref Get( destination );
+		CheckRange( in src, sourceMip, 1, sourceLayer, layers );
+		CheckRange( in dst, destinationMip, 1, destinationLayer, layers );
+		if ( Math.Max( src.Info.Width >> sourceMip, 1 ) > Math.Max( dst.Info.Width >> destinationMip, 1 ) || Math.Max( src.Info.Height >> sourceMip, 1 ) > Math.Max( dst.Info.Height >> destinationMip, 1 ) )
+			throw new ArgumentOutOfRangeException( nameof( destination ), "The source mip is larger than the destination's" );
+	}
+
+	// Vulkan doesn't check a subresource range without validation layers
+	static void CheckRange( in TextureRecord record, int baseMip, int mips, int baseLayer, int layers )
+	{
+		if ( baseMip < 0 || mips < 1 || mips > Math.Max( record.Info.Mips, 1 ) - baseMip )
+			throw new ArgumentOutOfRangeException( nameof( baseMip ), $"Mips {baseMip} to {(long)baseMip + mips - 1} of a texture with {record.Info.Mips}" );
+		if ( baseLayer < 0 || layers < 1 || layers > Math.Max( record.ArrayLayers, 1 ) - baseLayer )
+			throw new ArgumentOutOfRangeException( nameof( baseLayer ), $"Layers {baseLayer} to {(long)baseLayer + layers - 1} of a texture with {record.ArrayLayers}" );
 	}
 
 	/// <summary>The texture's creation parameters.</summary>
@@ -1065,14 +1116,16 @@ public sealed unsafe partial class Device
 	}
 
 	/// <summary>
-	/// Graphics layouts need independent sets when pipeline libraries are enabled, even for whole pipelines,
-	/// because AMD drivers otherwise misread push constants. Vulkan forbids that flag on compute layouts.
+	/// Graphics layouts use independent sets when pipeline libraries are enabled on non-NVIDIA devices, even for whole
+	/// pipelines, because AMD drivers otherwise misread push constants. Borealis passes the same full layout to every
+	/// shader library, so independent sets aren't required by Vulkan, and NVIDIA R615+ drivers mis-rank per-draw sets
+	/// against task-visible bindless/view sets when the flag is set. Vulkan forbids that flag on compute layouts.
 	/// </summary>
 	internal ulong PipelineLayout( BindingLayoutHandle[] sets, bool graphics )
 	{
 		if ( sets is { Length: > ShaderAbi.BindlessSet } ) throw new ArgumentException( $"Sets 0 to {ShaderAbi.BindlessSet - 1} are the pipeline's; set {ShaderAbi.BindlessSet} is the bindless table" );
 
-		var metadata = new PipelineSetLayouts( SetLayoutOf( sets, 0 ), SetLayoutOf( sets, 1 ), SetLayoutOf( sets, 2 ), SetLayoutOf( sets, 3 ), graphics && pipelineLibraries );
+		var metadata = new PipelineSetLayouts( SetLayoutOf( sets, 0 ), SetLayoutOf( sets, 1 ), SetLayoutOf( sets, 2 ), SetLayoutOf( sets, 3 ), graphics && independentSets );
 		var key = (Sets: (metadata.First.Handle, metadata.Second.Handle, metadata.Third.Handle, metadata.Fourth.Handle), metadata.Independent, PushStages: graphics ? StageAll : ComputePushStages);
 		PipelineLayoutSetsRead?.Invoke();
 		lock ( pipelineLayouts )

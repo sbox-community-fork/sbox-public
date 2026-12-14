@@ -8,13 +8,13 @@ namespace Editor;
 public partial class ProjectPublisher
 {
 	/// <summary>
-	/// The package type whose files go in a workshop item rather than on the backend ("map", "game" or "addon"), or null
-	/// if this isn't one of those. It's the item's tag on the Workshop.
+	/// The package type whose files go in a workshop item rather than on the backend ("map", "clothing", "game" or
+	/// "addon"), or null if this isn't one of those. It's the item's tag on the Workshop.
 	/// </summary>
 	string WorkshopType;
 
 	/// <summary>
-	/// The map asset being published to a workshop item, which remembers the item's id. Null for a game or addon.
+	/// The map or clothing asset being published to a workshop item, which remembers the item's id. Null for a game or addon.
 	/// </summary>
 	Asset WorkshopAsset;
 
@@ -72,19 +72,19 @@ public partial class ProjectPublisher
 	/// </summary>
 	static bool IsWorkshopAsset( Asset asset )
 	{
-		return asset.Publishing.PackageType() == "map";
+		return asset.Publishing.PackageType() is "map" or "clothing";
 	}
 
 	/// <summary>
-	/// The package type whose files publishing this project puts in a workshop item - "map" for a map asset,
-	/// "game" for a game, "addon" for an addon - or null if they go on the backend
+	/// The package type whose files publishing this project puts in a workshop item - "map" or "clothing" for those
+	/// assets, "game" for a game, "addon" for an addon - or null if they go on the backend
 	/// </summary>
 	static string WorkshopTypeFor( Project project )
 	{
 		if ( project.ProjectSourceObject is Asset asset )
 			return IsWorkshopAsset( asset ) ? asset.Publishing.PackageType() : null;
 
-		return project.Config.Type is "game" or "addon" or "map" && !project.Config.IsStandaloneOnly
+		return project.Config.Type is "game" or "addon" or "map" or "clothing" && !project.Config.IsStandaloneOnly
 			? project.Config.Type
 			: null;
 	}
@@ -110,6 +110,11 @@ public partial class ProjectPublisher
 	{
 		return asset is not null ? asset.MetaData.Get( "WorkshopId", 0UL ) : project.Config.GetMetaOrDefault( "WorkshopId", 0UL );
 	}
+
+	/// <summary>
+	/// The workshop item ID kept from this project's last upload, or 0: a map's from its asset, anything else's from the project
+	/// </summary>
+	public static ulong GetSavedWorkshopItemId( Project project ) => SavedWorkshopItemId( project, project.ProjectSourceObject as Asset );
 
 	/// <summary>
 	/// The project's package as it's published on the backend, or null if it never has been. Not
@@ -311,12 +316,15 @@ public partial class ProjectPublisher
 	/// <summary>
 	/// Does this file go in the workshop item? Everything but the thumb, and of the code only the code archives
 	/// (<c>.cll</c>), so the item has everything playing it needs. Never a <c>.server.cll</c> - the item's public, and
-	/// that's the server's own code.
+	/// that's the server's own code. Clothing only gets compiled files - no scripts, sources or thumbnails.
 	/// </summary>
 	bool GoesInWorkshop( ProjectFile file )
 	{
 		if ( file == WorkshopThumb )
 			return false;
+
+		if ( WorkshopType == "clothing" )
+			return file.Name.EndsWith( "_c", StringComparison.OrdinalIgnoreCase );
 
 		if ( !IsCode( file ) )
 			return true;
@@ -360,6 +368,7 @@ public partial class ProjectPublisher
 	static readonly Dictionary<string, string[]> WorkshopMetaKeys = new()
 	{
 		["map"] = ["PrimaryAsset", "ParentPackage"],
+		["clothing"] = ["PrimaryAsset"],
 		["addon"] = ["ParentPackage"],
 		["game"] = ["LaunchMode", "MaxPlayers", "MinPlayers", "RecommendedMinPlayers", "RecommendedMaxPlayers", "ControlModes", "UsesStreamerFeatures", "AllowAddons", "AddonTypes", "MapSettings"],
 	};
@@ -368,6 +377,11 @@ public partial class ProjectPublisher
 	/// The project meta key the tags picked for its workshop item are kept under
 	/// </summary>
 	public const string WorkshopTagsMetaKey = "WorkshopTags";
+
+	/// <summary>
+	/// The tag on clothing items uploaded as compiled files only
+	/// </summary>
+	public const string CompiledTag = "compiled";
 
 	/// <summary>
 	/// The tags that can be picked for a workshop item of this type ("map" or "game"). Keep them the same as the
@@ -407,6 +421,10 @@ public partial class ProjectPublisher
 	{
 		var tags = new List<string> { WorkshopType };
 		var choices = WorkshopTagChoices( WorkshopType );
+
+		// Marks clothing uploaded as compiled files only, so it can be told apart from older uploads
+		if ( WorkshopType == "clothing" )
+			tags.Add( CompiledTag );
 
 		// Make the target searchable without fetching each item's metadata.
 		if ( WorkshopType == "addon" && Package.TryParseIdentParts( Project.Config.GetMetaOrDefault<string>( "ParentPackage", null ), out var target ) )
@@ -530,9 +548,9 @@ public partial class ProjectPublisher
 	public static bool PublishesToWorkshop( Project project ) => WorkshopTypeFor( project ) is not null;
 
 	/// <summary>
-	/// Addons are identified and published entirely through Steam Workshop, without a backend package.
+	/// Addons, maps and clothing are identified and published entirely through Steam Workshop, without a backend package.
 	/// </summary>
-	public static bool PublishesOnlyToWorkshop( Project project ) => project.Config.Type is "addon" or "map";
+	public static bool PublishesOnlyToWorkshop( Project project ) => project.Config.Type is "addon" or "map" or "clothing";
 
 	/// <summary>
 	/// The workshop item this publishes to, or 0 if it'll create a new one
@@ -656,7 +674,8 @@ public partial class ProjectPublisher
 
 			var isNewItem = WorkshopItemId == 0;
 
-			var itemId = await WorkshopSubmit( WorkshopItemId, folder, false, item =>
+			// Clothing is sold as Steam inventory items, which need a microtransaction item
+			var itemId = await WorkshopSubmit( WorkshopItemId, folder, WorkshopType == "clothing", item =>
 			{
 				workshopItem = item;
 
@@ -751,7 +770,7 @@ public partial class ProjectPublisher
 
 		WorkshopItemId = itemId;
 
-		// Kept for the next publish - a map's in its asset's metadata, a game or addon's in its project
+		// Kept for the next publish - a map or clothing's in its asset's metadata, a game or addon's in its project
 		if ( WorkshopAsset is not null )
 		{
 			WorkshopAsset.MetaData.Set( "WorkshopId", itemId );

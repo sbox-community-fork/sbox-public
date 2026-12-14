@@ -25,6 +25,13 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 	private const int MaxManifestLookbackCommits = 128;
 
 	/// <summary>
+	/// How long a download may go without receiving a byte before it's abandoned and retried.
+	/// <see cref="HttpClient.Timeout"/> stops applying once the response headers arrive, so without this
+	/// a connection that stalls mid-body holds its download slot forever.
+	/// </summary>
+	private static readonly TimeSpan ReadStallTimeout = TimeSpan.FromSeconds( 30 );
+
+	/// <summary>
 	/// Size and modification time of every file verified against its manifest hash on the last run.
 	/// An unchanged size+mtime is trusted instead of rehashing, which turns the ~10 GB verify pass into
 	/// a stat pass; that is what makes running this from a git hook on every checkout bearable.
@@ -61,6 +68,11 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 			var requireMatchingNativeInputs = nativeBinariesOnly && !string.IsNullOrEmpty( Environment.GetEnvironmentVariable( "GITHUB_BASE_REF" ) );
 
 			ArtifactManifest manifest = null;
+
+			// A manifest's native binaries were built against that commit's interop definitions. One whose definitions differ
+			// from this checkout's restores binaries the managed side can't talk to (igen_engine reports the two hashes), so
+			// the first manifest found is only a fallback: a candidate whose definitions are ours is what we're after.
+			ArtifactManifest fallback = null;
 			for ( var candidateIndex = 0; candidateIndex < commitCandidates.Count; candidateIndex++ )
 			{
 				var candidate = commitCandidates[candidateIndex];
@@ -84,9 +96,19 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 					continue;
 				}
 
+				fallback ??= candidateManifest;
+
+				if ( !DefinitionsMatch( candidate ) )
+				{
+					Log.Detail( $"Definitions differ from {candidate}'s; keeping its manifest as a fallback." );
+					continue;
+				}
+
 				manifest = candidateManifest;
 				break;
 			}
+
+			manifest ??= fallback;
 
 			if ( manifest is null )
 			{
@@ -111,7 +133,9 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 			var repoRoot = Path.TrimEndingDirectorySeparator( Path.GetFullPath( Directory.GetCurrentDirectory() ) );
 			// A binaries-only restore touches no compiled assets
 			var recorded = nativeBinariesOnly ? [] : ContentRoots.RecordedOutputs( Path.Combine( repoRoot, "game" ) );
-			return DownloadArtifacts( httpClient, manifest, repoRoot, IsWanted, recorded );
+			var restored = DownloadArtifacts( httpClient, manifest, repoRoot, IsWanted, recorded );
+			EnsureToolsAreExecutable( Path.Combine( repoRoot, "game", "bin", NativePlatform.Current.DirectoryName ) );
+			return restored;
 		}
 		catch ( AggregateException ex )
 		{
@@ -126,6 +150,49 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 		{
 			Log.Error( $"Public artifact download failed with error: {ex}" );
 			return ExitCode.Failure;
+		}
+	}
+
+	/// <summary>
+	/// A manifest hashes content and says nothing about how a file runs, so a restored tool lands as
+	/// plain bytes: 0644, and every spawn of it fails with a permission error. Shared libraries are
+	/// dlopen'ed and need no bit, so this is the ELF images that aren't libraries.
+	/// </summary>
+	private static void EnsureToolsAreExecutable( string directory )
+	{
+		if ( !OperatingSystem.IsLinux() || !Directory.Exists( directory ) )
+			return;
+
+		Span<byte> magic = stackalloc byte[4];
+
+		foreach ( var path in Directory.EnumerateFiles( directory, "*", SearchOption.AllDirectories ) )
+		{
+			var name = Path.GetFileName( path );
+
+			// libfoo.so, libSDL3.so.0, plugin bundles - all loaded, never spawned.
+			if ( name.Contains( ".so", StringComparison.OrdinalIgnoreCase ) )
+				continue;
+
+			try
+			{
+				var mode = File.GetUnixFileMode( path );
+				if ( (mode & UnixFileMode.UserExecute) != 0 )
+					continue;
+
+				using ( var stream = File.OpenRead( path ) )
+				{
+					if ( stream.Read( magic ) < magic.Length )
+						continue;
+				}
+
+				if ( magic[0] != 0x7f || magic[1] != 'E' || magic[2] != 'L' || magic[3] != 'F' )
+					continue;
+
+				File.SetUnixFileMode( path, mode | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute );
+				Log.Detail( $"Restored the execute bit on {name}." );
+			}
+			catch ( IOException ) { }
+			catch ( UnauthorizedAccessException ) { }
 		}
 	}
 
@@ -200,6 +267,16 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 				var destination = Path.GetFullPath( Path.Combine( repoRoot, relative ) );
 				if ( Path.IsPathRooted( relative ) || relative.Contains( ':' ) || !destination.StartsWith( rootPrefix, pathComparison ) )
 					throw new InvalidOperationException( $"Artifact path is outside the repository: '{entry.Path}'." );
+
+				if ( IsCompiledOutput( artifactPath ) && File.Exists( destination ) )
+				{
+					// Compiled outputs are owned by the local toolchain once seeded: refresh
+					// the state snapshot, never regress the bytes. Genuine staleness against
+					// changed sources is the fingerprint system's job and self-heals there.
+					newState[entry.Path] = Snapshot( entry, destination );
+					Interlocked.Increment( ref skippedCount );
+					return;
+				}
 
 				if ( knownState.TryGetValue( entry.Path, out var known ) && IsUnchanged( destination, known, entry ) )
 				{
@@ -405,6 +482,25 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 		return commits;
 	}
 
+	/// <summary>
+	/// Whether a commit's interop definitions are this checkout's: what the generated bindings hash, and so what the native
+	/// binaries in its manifest were built against.
+	/// </summary>
+	private static bool DefinitionsMatch( string commit )
+	{
+		var changed = false;
+		var success = Utility.RunProcess(
+			"git",
+			$"diff --name-only --no-renames --no-ext-diff {commit} HEAD -- engine/Definitions engine/manifest.def",
+			onDataReceived: ( _, e ) =>
+			{
+				if ( !string.IsNullOrWhiteSpace( e.Data ) )
+					changed = true;
+			} );
+
+		return success && !changed;
+	}
+
 	private static ArtifactManifest DownloadManifest( HttpClient httpClient, string baseUrl, string commitHash )
 	{
 		var manifestUrl = $"{baseUrl.TrimEnd( '/' )}/manifests/{commitHash}.json";
@@ -507,8 +603,9 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 			using ( var fileStream = File.Open( temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None ) )
 			{
 				var buffer = new byte[81920];
+				using var stall = new CancellationTokenSource();
 				int read;
-				while ( (read = downloadStream.Read( buffer, 0, buffer.Length )) > 0 )
+				while ( (read = ReadWithStallTimeout( downloadStream, buffer, stall, hash )) > 0 )
 				{
 					onBytes( read );
 					fileStream.Write( buffer, 0, read );
@@ -530,6 +627,23 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 		finally
 		{
 			DeleteIfExists( temporary, message => progress.Messages.Enqueue( (true, message) ) );
+		}
+	}
+
+	/// <summary>
+	/// Reads the next chunk, failing with a <see cref="TimeoutException"/> if nothing arrives within <see cref="ReadStallTimeout"/>.
+	/// The same <paramref name="stall"/> source is rearmed for every read of a download, so the window restarts with each chunk.
+	/// </summary>
+	private static int ReadWithStallTimeout( Stream stream, byte[] buffer, CancellationTokenSource stall, string hash )
+	{
+		stall.CancelAfter( ReadStallTimeout );
+		try
+		{
+			return stream.ReadAsync( buffer, stall.Token ).AsTask().GetAwaiter().GetResult();
+		}
+		catch ( OperationCanceledException ) when ( stall.IsCancellationRequested )
+		{
+			throw new TimeoutException( $"No data received for {ReadStallTimeout.TotalSeconds:0}s while downloading artifact {hash}." );
 		}
 	}
 
@@ -613,6 +727,22 @@ internal class DownloadPublicArtifacts( bool nativeBinariesOnly = false, bool sh
 			return false;
 
 		return info.LastWriteTimeUtc.Ticks == known.ModifiedTicks;
+	}
+
+	/// <summary>
+	/// Compiled asset outputs (<c>*.*_c</c>, mirroring the uploader glob in
+	/// <see cref="SyncPublicRepo"/>) are owned by the local toolchain once seeded:
+	/// restoring them from the CDN would regress locally compiled results. Compiled
+	/// shaders are not: <see cref="IsCompiledShader"/> decides those, as the renderer
+	/// is what changes when they do.
+	/// </summary>
+	private static bool IsCompiledOutput( string artifactPath )
+	{
+		var file = artifactPath.Replace( '\\', '/' );
+		var slash = file.LastIndexOf( '/' );
+		file = slash < 0 ? file : file[(slash + 1)..];
+		return file.Contains( '.' ) && file.EndsWith( "_c", StringComparison.OrdinalIgnoreCase )
+			&& !artifactPath.EndsWith( ".shader_c", StringComparison.OrdinalIgnoreCase );
 	}
 
 	/// <summary>

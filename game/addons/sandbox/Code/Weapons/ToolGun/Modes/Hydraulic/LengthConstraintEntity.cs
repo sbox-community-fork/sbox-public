@@ -10,6 +10,8 @@ using Sandbox.Utility;
 [Title( "#tool.entity.lengthconstraintentity" )]
 public sealed class LengthConstraintEntity : Component, IPlayerControllable
 {
+	bool IPlayerControllable.HasCreatorInput => Push.UsesCreator || Pull.UsesCreator || Toggle.UsesCreator || Activate.UsesCreator;
+
 	public enum ConstraintKind
 	{
 		Hydraulic,
@@ -164,11 +166,16 @@ public sealed class LengthConstraintEntity : Component, IPlayerControllable
 	[SignalInput.Analog( Id = nameof( Activate ) )]
 	public void ActivateSignal( SignalEvent value ) => ActivateLength( value.Analog, value.Released );
 
+	private bool _activateDown;
+
 	public void OnControl()
 	{
 		PushLength( Push.GetAnalog() );
 		PullLength( Pull.GetAnalog() );
-		ActivateLength( Activate.GetAnalog(), Activate.Released() );
+
+		var amount = Activate.GetAnalog();
+		ActivateLength( amount, Activate.Released( amount > 0f, ref _activateDown ) );
+
 		if ( Toggle.Pressed() ) ToggleTarget();
 	}
 
@@ -233,6 +240,8 @@ public sealed class LengthConstraintEntity : Component, IPlayerControllable
 		Joint.MinLength = jointLength;
 		Joint.MaxLength = jointLength;
 
+		var body = Joint.Body;
+
 		if ( GetComponent<CapsuleCollider>() is CapsuleCollider capsule )
 		{
 			if ( capsule != _configuredCapsule )
@@ -246,15 +255,19 @@ public sealed class LengthConstraintEntity : Component, IPlayerControllable
 
 			var capsuleTransform = capsule.WorldTransform;
 			capsule.Start = capsuleTransform.PointToLocal( Joint.GameObject.WorldPosition );
-			capsule.End = capsuleTransform.PointToLocal( Joint.Body.WorldPosition );
+
+			if ( body.IsValid() && !body.IsDestroyed )
+			{
+				capsule.End = capsuleTransform.PointToLocal( body.WorldPosition );
+			}
 		}
 
-		if ( renderer.IsValid() )
+		if ( renderer.IsValid() && body.IsValid() && !body.IsDestroyed )
 		{
 			renderer.CreateBoneObjects = true;
 
 			var a = Joint.GameObject.WorldPosition;
-			var line = Joint.Body.WorldPosition - a;
+			var line = body.WorldPosition - a;
 			var lineRotation = Rotation.LookAt( line, WorldRotation.Up );
 			var direction = line.Normal;
 			var len = line.Length - MinLength;

@@ -13,6 +13,8 @@ namespace Sandbox;
 
 internal partial class GameInstanceDll : Engine.IGameInstanceDll
 {
+	static readonly ProfileScope ResetEnvironmentScope = new( "GameInstanceDll.ResetEnvironment" );
+
 	public static GameInstanceDll Current { get; private set; }
 
 	public static GameInstance gameInstance;
@@ -36,8 +38,13 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 	private CancellationTokenSource _loadGameCts;
 	private Task<bool> _loadGameTask;
 
+	/// <summary>
+	/// Set up the game context, file mounts and package loader.
+	/// </summary>
 	public void Bootstrap()
 	{
+		using var timing = ProfileScope.Open( "GameInstanceDll.Bootstrap" );
+
 		Current = this;
 		Sandbox.WorkshopItems.Current = WorkshopItems;
 
@@ -59,13 +66,6 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 		//
 		GlobalContext.Current.FileMount = new AggregateFileSystem();
 		{
-			if ( Application.IsEditor )
-			{
-				// If we're in the editor, also mount the cloud folder, which is where we 
-				// download resources and assets from sbox.game to.
-				FileSystem.Mounted.Mount( EngineFileSystem.LibraryContent );
-			}
-
 			FileSystem.Mounted.CreateAndMount( EngineFileSystem.Root, "/core/" );
 
 			if ( !Application.IsStandalone )
@@ -90,8 +90,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 	public async Task Initialize()
 	{
-		using ( ProfileScope.Open( "game_instance.reset_environment" ) )
-			ResetEnvironment();
+		ResetEnvironment();
 
 		Networking.StartThread();
 
@@ -143,6 +142,8 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 	/// </summary>
 	public void ResetEnvironment()
 	{
+		using var timing = ResetEnvironmentScope.Start();
+
 		var hadPreviousEnvironment = gameLoadStarted || gameInstance is not null || DidMountNetworkedFiles
 			|| AssemblyEnroller?.GetLoadedAssemblies().Length > 0;
 		gameLoadStarted = false;
@@ -315,7 +316,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			// Start collecting what the last game left, in the background: a blocking collection of the whole heap freezes
 			// every managed thread, the audio mixer included, for a third of a second. It returns at once, so the last
 			// game's finalizers run during the next load and the native releases they queue run between its frames.
-			GC.Collect( GC.MaxGeneration, GCCollectionMode.Forced, blocking: false );
+			_ = ManagedHeap.CollectFullAsync();
 		}
 	}
 
@@ -693,7 +694,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 		// The previous load hid the loading screen on its way out, it's ours now
 		LoadingScreen.IsVisible = true;
 
-		var launch = Api.Activity.LoadBegin( ident, flags.Contains( GameLoadingFlags.Remote ) );
+		var launch = Api.Activity.LoadBegin( ident, flags.Contains( GameLoadingFlags.Remote ), flags.Contains( GameLoadingFlags.Menu ) );
 
 		try
 		{
@@ -768,20 +769,6 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 		if ( !Application.IsDedicatedServer && !Application.IsStandalone )
 		{
-			// Get the stats ready
-			var s = Sandbox.Services.Stats.GetGlobalStats( ident );
-			if ( !s.IsRefreshing )
-			{
-				_ = s.Refresh();
-			}
-
-			// get the local stats too
-			var playerStats = Sandbox.Services.Stats.GetLocalPlayerStats( ident );
-			if ( !playerStats.IsRefreshing )
-			{
-				_ = playerStats.Refresh();
-			}
-
 			await Task.Yield();
 			LoadingScreen.Title ??= "Loading..";
 
@@ -795,6 +782,20 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 					LoadingScreen.Media = package.LoadingScreen.MediaUrl;
 					LoadingScreen.Package = package;
 				}
+			}
+
+			// Get the stats ready. They find the game by its Workshop ID, so this needs the fetched package.
+			var s = Sandbox.Services.Stats.GetGlobalStats( ident );
+			if ( !s.IsRefreshing )
+			{
+				_ = s.Refresh();
+			}
+
+			// get the local stats too
+			var playerStats = Sandbox.Services.Stats.GetLocalPlayerStats( ident );
+			if ( !playerStats.IsRefreshing )
+			{
+				_ = playerStats.Refresh();
 			}
 		}
 
@@ -825,6 +826,8 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			{
 				await Task.Yield();
 			}
+
+			await Mounting.Directory.IndexMounts( ( done, total ) => LoadingScreen.Title = $"Indexing Mounts ({done}/{total})", ct );
 
 			if ( !await newInstance.LoadAsync( AssemblyEnroller, ct ) )
 			{
@@ -881,14 +884,11 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			{
 				Api.Activity.LoadStage( "scene" );
 
-				// The scene loads synchronously, so the title shown until it returns is whatever the last frame drew
-				LoadingScreen.Title = "Loading Scene";
-				await Task.Yield();
-				ct.ThrowIfCancellationRequested();
+				if ( !Application.IsEditor ) Game.IsPlaying = true;
 
-				if ( !gameInstance.OpenStartupScene() )
+				if ( !await gameInstance.LoadSceneAsync( ct ) )
 				{
-					throw new Exception( "Failed to load startup scene" );
+					throw new Exception( Game.ActiveScene?.LoadingFailure ?? "Failed to load startup scene" );
 				}
 			}
 
@@ -964,7 +964,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 		Game.IsPlaying = true;
 
-		if ( !gameInstance.OpenStartupScene() )
+		if ( !gameInstance.LoadScene() )
 		{
 			Log.Warning( "There was a problem opening the StartupScene" );
 			Game.ActiveScene?.Destroy();
@@ -1029,48 +1029,6 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 	object IGameInstanceDll.GetSceneListenerMetrics()
 	{
 		return Game.ActiveScene.GetListenerMetrics();
-	}
-
-	[ConCmd( "game", ConVarFlags.Protected, Help = "Play a game" )]
-	public static async Task StartGame( string gameIdent, string mapIdent = null )
-	{
-		// We don't want to open games in the editor
-		if ( Application.IsEditor )
-			return;
-
-		Api.Activity.GameRequested( new( "console", gameIdent ), replace: false );
-
-		// Local automation can launch a project directly, just like a dedicated server.
-		if ( (Application.IsDedicatedServer || Sandbox.Utility.CommandLine.HasSwitch( "-mcp" ))
-			&& gameIdent.EndsWith( ".sbproj", StringComparison.OrdinalIgnoreCase ) )
-		{
-			await Project.InitializeBuiltIn( false );
-
-			var project = await Project.AddGameFromFile( gameIdent );
-
-			if ( project is null )
-			{
-				Log.Error( $"Unable to load {gameIdent}" );
-				return;
-			}
-
-			gameIdent = project.Package.FullIdent;
-		}
-
-		Log.Info( $"Loading game '{gameIdent}'" );
-
-		LaunchArguments.Map = mapIdent;
-
-		if ( LaunchArguments.Map is not null )
-		{
-			Log.Info( $" with map: '{LaunchArguments.Map}'" );
-		}
-
-		LoadingScreen.IsVisible = true;
-		LoadingScreen.Media = null;
-		LoadingScreen.Title = null;
-
-		await Current.LoadGamePackageAsync( gameIdent, GameLoadingFlags.Host, default );
 	}
 
 	public static void Create()

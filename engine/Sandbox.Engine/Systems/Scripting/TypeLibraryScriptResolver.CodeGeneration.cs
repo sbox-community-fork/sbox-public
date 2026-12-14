@@ -1,5 +1,6 @@
 using Breen;
 using Sandbox.Internal;
+using System.Buffers;
 using System.Reflection;
 
 namespace Sandbox;
@@ -15,6 +16,28 @@ internal sealed partial class TypeLibraryScriptResolver
 		typeof( SourceLocationAttribute ), typeof( DescriptionAttribute ), typeof( SkipHotloadAttribute ), typeof( Attribute ),
 		typeof( IUpdateSubscriber ), typeof( IFixedUpdateSubscriber ), typeof( IPreRenderSubscriber )
 	];
+
+	private static readonly SearchValues<string> NetworkingSourceFragments = SearchValues.Create(
+		GeneratedTypes.Where( IsNetworkingAttribute ).Select( GetNetworkingSourceFragment )
+			.Concat( [@"\u", @"\U", "::"] ).ToArray(), StringComparison.Ordinal );
+
+	private static string GetNetworkingSourceFragment( Type type )
+	{
+		if ( type.DeclaringType is { } owner )
+		{
+			return owner.Name;
+		}
+
+		const string suffix = nameof( Attribute );
+		return type.Name.EndsWith( suffix, StringComparison.Ordinal ) ? type.Name[..^suffix.Length] : type.Name;
+	}
+
+	/// <summary>
+	/// Rules out files with no possible networking attribute. Escapes, aliases and non-ASCII
+	/// identifiers can change the name Roslyn sees, so those files still require a syntax check.
+	/// </summary>
+	internal static bool MayContainNetworkingAttribute( ReadOnlySpan<char> source ) =>
+		source.Contains( '[' ) && (source.ContainsAny( NetworkingSourceFragments ) || source.ContainsAnyExceptInRange( '\0', '\x7f' ));
 
 	internal static bool IsNetworkingAttribute( Type type ) => type == typeof( SyncAttribute )
 		|| type == typeof( Rpc.BroadcastAttribute ) || type == typeof( Rpc.HostAttribute ) || type == typeof( Rpc.OwnerAttribute );
@@ -50,8 +73,12 @@ internal sealed partial class TypeLibraryScriptResolver
 			members.AddRange( type.GetMethods( BindingFlags.Public | BindingFlags.Static ).Where( method => method.Name is "OnWrappedGet" or "OnWrappedSet" ) );
 		}
 
-		// The safe shared pool returns ArrayPool<T>, whose concrete implementation is private.
-		// Allow its buffer operations without exposing the BCL shared pool or pool factories.
+		// A script's ArrayPool<T>.Shared is the runtime's pool for sandboxed code, whose concrete type is private. Allow its
+		// buffer operations, and nothing that reaches the pool trusted code rents from or makes pools (Create)
+		if ( IsClosedArrayPool( type ) )
+		{
+			members.Add( GetSandboxedPoolProperty( type ) );
+		}
 		for ( var contract = type; contract is not null; contract = contract.BaseType )
 		{
 			if ( !contract.IsGenericType || contract.GetGenericTypeDefinition() != typeof( System.Buffers.ArrayPool<> ) ) continue;

@@ -46,6 +46,10 @@ public class AppSystem
 	{
 		InstallRenderers();
 
+		// No collection whose pause grows with the heap while the game runs. The stock collector does its gen2s in the
+		// background. On Satori this is what turns on its low latency mode: concurrent marking except in a collection asked for
+		// as blocking, and no compaction except a gen2's incremental relocation of a few regions (a few ms) or a compacting
+		// collection asked for, such as ClosedGameMemory's.
 		GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
 		try
 		{
@@ -122,11 +126,8 @@ public class AppSystem
 
 			Application.TryLoadVersionInfo( Environment.CurrentDirectory );
 
-			//
-			// Putting ErrorReporter.Initialize(); before Init here causes engine2.dll 
-			// to be unable to load. I dont know wtf and I spent too much time looking into it.
-			// It's finding the assemblies still, The last dll it loads is tier0.dll.
-			//
+			// Load the native runtime before managed error reporting: on Windows the managed Sentry.dll can shadow
+			// tier0's native sentry.dll dependency. NetCore keeps the native runtime loaded across engine restarts.
 
 			Init();
 
@@ -250,6 +251,7 @@ public class AppSystem
 
 		// Flush mount utility preview cache — holds strong refs to textures
 		Mounting.MountUtility.FlushCache();
+		ThumbnailRenderQueue.Shared.Clear();
 
 		ConsoleConfig.Shutdown();
 		ConVarSystem.ClearNativeCommands();
@@ -465,9 +467,6 @@ public class AppSystem
 				gameWindow = new GameWindow( createInfo.WindowTitle, startupWindow );
 				startupWindow = null;
 			}
-
-			// Show the startup image before services initialize, and overlap their work with pipeline-cache loading.
-			_appSystem.StartBackgroundSystems();
 		} );
 
 		if ( createInfo.Flags.HasFlag( AppSystemFlags.IsStandaloneGame ) )

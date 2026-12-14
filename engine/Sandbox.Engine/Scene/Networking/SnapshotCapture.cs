@@ -1,10 +1,9 @@
 using Sandbox.Network;
-using System.Text.Json.Nodes;
 
 namespace Sandbox;
 
 /// <summary>
-/// Owns the data captured from a scene. Materialization only reads detached JSON and bytes;
+/// Owns the data captured from a scene. Materialization only reads JSON already written as bytes;
 /// scene callbacks, sync tables and blob serializers have already run on the main thread.
 /// </summary>
 internal sealed class SnapshotCapture
@@ -61,6 +60,7 @@ internal sealed class SnapshotCapture
 			Time = Snapshot.Time,
 			SceneData = SceneJson.Value,
 			BlobData = SceneBlobs?.Value ?? Snapshot.BlobData,
+			BlobSources = Snapshot.BlobSources,
 			GameObjectSystems = Snapshot.GameObjectSystems,
 			NetworkObjects = new List<object>( Snapshot.NetworkObjects.Count )
 		};
@@ -78,8 +78,4 @@ internal sealed class SnapshotCapture
 
 		return result;
 	}
-
-	// Custom JSON populators can return nodes they still own, or JsonValue<T> with a
-	// deferred converter. Copy the tree and execute those converters during capture.
-	internal static JsonNode Detach( JsonNode node ) => node?.DeepClone();
 }
